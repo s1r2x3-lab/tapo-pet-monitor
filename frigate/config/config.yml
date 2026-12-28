@@ -1,0 +1,161 @@
+# ==============================================================================
+# Frigate NVR 設定檔（專為 TP-Link Tapo 旋轉機 + 寵物追蹤最佳化）
+# 啟動後可從瀏覽器開啟 http://<你的NAS_IP>:5000 視覺化畫定區域與查看回放
+# ==============================================================================
+
+mqtt:
+  enabled: true
+  host: mosquitto
+  port: 1883
+  topic_prefix: frigate
+
+# ------------------------------------------------------------------------------
+# AI 偵測引擎設定
+# 預設使用 CPU（相容所有 x86 / ARM NAS）。
+# 若你的 NAS 有 Intel CPU 或 Coral TPU，可改用下方進階加速設定降低 CPU 負載。
+# ------------------------------------------------------------------------------
+detectors:
+  cpu1:
+    type: cpu
+    num_threads: 2
+
+# [選配 1] Intel iGPU / OpenVINO（需同時在 docker-compose.yml 取消 /dev/dri/renderD128 註解）
+# detectors:
+#   ov:
+#     type: openvino
+#     device: AUTO
+# model:
+#   width: 300
+#   height: 300
+#   input_tensor: nhwc
+#   input_pixel_format: bgr
+#   path: /openvino-model/ssdlite_mobilenet_v2.xml
+#   labelmap_path: /openvino-model/coco_91cl_bkgr.txt
+
+# [選配 2] Google Coral USB TPU（需同時在 docker-compose.yml 取消 /dev/bus/usb 註解）
+# detectors:
+#   coral:
+#     type: edgetpu
+#     device: usb
+
+# ------------------------------------------------------------------------------
+# go2rtc 串流轉發（解決 Tapo 同時多連線斷線問題，並分離高畫質錄影與低耗能偵測）
+# stream1 = 主串流（1080p/2K 高畫質，用於錄影與截圖）
+# stream2 = 子串流（640x360 省資源，用於 AI 貓狗辨識）
+# ------------------------------------------------------------------------------
+go2rtc:
+  streams:
+    living_room_cam:
+      - rtsp://{FRIGATE_TAPO_USER}:{FRIGATE_TAPO_PASSWORD}@{FRIGATE_TAPO_IP}:554/stream1
+    living_room_cam_sub:
+      - rtsp://{FRIGATE_TAPO_USER}:{FRIGATE_TAPO_PASSWORD}@{FRIGATE_TAPO_IP}:554/stream2
+
+# ------------------------------------------------------------------------------
+# 全域物件偵測與錄影設定
+# ------------------------------------------------------------------------------
+objects:
+  track:
+    - cat
+    - dog
+    # 若家裡有鳥類寵物，可取消下行註解：
+    # - bird
+  filters:
+    cat:
+      min_score: 0.55
+      threshold: 0.65
+    dog:
+      min_score: 0.55
+      threshold: 0.65
+
+record:
+  enabled: true
+  retain:
+    days: 3          # 一般動作畫面保留 3 天（保護 NAS 硬碟空間）
+    mode: motion
+  alerts:
+    pre_capture: 5   # 寵物出現前多錄 5 秒（確保看到完整走進畫面的過程）
+    post_capture: 5  # 寵物離開後多錄 5 秒
+    retain:
+      days: 14       # 寵物活動事件短片保留 14 天
+      mode: active_objects
+  detections:
+    pre_capture: 5
+    post_capture: 5
+    retain:
+      days: 7
+      mode: active_objects
+
+snapshots:
+  enabled: true
+  timestamp: false
+  bounding_box: true
+  retain:
+    default: 14
+
+# ------------------------------------------------------------------------------
+# 攝影機設定（若有多支 Tapo，可複製整個 living_room_cam 區塊並改名）
+# ------------------------------------------------------------------------------
+cameras:
+  living_room_cam:
+    enabled: true
+    ffmpeg:
+      # 若為 Intel NAS 且已在 docker-compose.yml 開啟 /dev/dri/renderD128，可取消下行註解：
+      # hwaccel_args: preset-vaapi
+      inputs:
+        - path: rtsp://127.0.0.1:8554/living_room_cam_sub
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+        - path: rtsp://127.0.0.1:8554/living_room_cam
+          input_args: preset-rtsp-restream
+          roles:
+            - record
+      output_args:
+        record: preset-record-generic-audio-aac
+
+    detect:
+      enabled: true
+      width: 640
+      height: 360
+      fps: 5
+
+    review:
+      alerts:
+        labels:
+          - cat
+          - dog
+      detections:
+        labels:
+          - cat
+          - dog
+
+    # --------------------------------------------------------------------------
+    # [區域追蹤設定] 強烈建議啟動後直接到 Frigate Web UI 視覺化拉框！
+    # 路徑：Frigate 網頁 -> Settings -> Configuration -> Masks & Zones Editor
+    # 畫好區域並存檔後，會自動產生類似下方的座標（區域名稱對應 .env 的 ZONE_DISPLAY_NAMES）
+    # --------------------------------------------------------------------------
+    # zones:
+    #   litter_box:
+    #     coordinates: 0.05,0.60,0.35,0.60,0.35,0.95,0.05,0.95
+    #     inertia: 3
+    #     objects:
+    #       - cat
+    #   food_bowl:
+    #     coordinates: 0.65,0.65,0.95,0.65,0.95,0.95,0.65,0.95
+    #     inertia: 3
+    #     objects:
+    #       - cat
+    #       - dog
+    #   sofa:
+    #     coordinates: 0.20,0.20,0.80,0.20,0.80,0.55,0.20,0.55
+    #     inertia: 3
+
+    # --------------------------------------------------------------------------
+    # [選配：雲台 PTZ 旋轉控制] Tapo C200/C210/C220/C225 支援 ONVIF（埠號 2020）
+    # 取消下方註解後，即可在 Telegram 使用 /ptz 控制鏡頭上下左右旋轉！
+    # --------------------------------------------------------------------------
+    # onvif:
+    #   host: "{FRIGATE_TAPO_IP}"
+    #   port: 2020
+    #   user: "{FRIGATE_TAPO_USER}"
+    #   password: "{FRIGATE_TAPO_PASSWORD}"

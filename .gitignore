@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+frigate/media/
+frigate/config/frigate.db*
+frigate/config/model_cache/
+bot/data/*.db*
+mosquitto/data/
+mosquitto/log/

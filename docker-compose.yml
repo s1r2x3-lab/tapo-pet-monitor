@@ -1,0 +1,119 @@
+services:
+  # ----------------------------------------------------------------------------
+  # 1. MQTT Broker（負責在 Frigate 與 Telegram Bot 之間即時傳遞寵物事件）
+  # ----------------------------------------------------------------------------
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: pet-mosquitto
+    restart: unless-stopped
+    volumes:
+      - ./mosquitto/config:/mosquitto/config:ro
+    networks:
+      - pet-monitor-net
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_pub -h localhost -t healthcheck -m ok || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ----------------------------------------------------------------------------
+  # 2. Frigate NVR（負責接 Tapo RTSP 串流、AI 貓狗偵測、區域判斷與錄影剪輯）
+  # ----------------------------------------------------------------------------
+  frigate:
+    image: ghcr.io/blakeblackshear/frigate:stable
+    container_name: pet-frigate
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    shm_size: "128mb" # 單支 1080p/2K 鏡頭建議 128mb，多支鏡頭可增至 256mb
+    ports:
+      - "${FRIGATE_WEB_PORT:-5000}:5000"   # Frigate Web UI（區網畫區域、看時間軸用）
+      - "8554:8554"                         # go2rtc RTSP 轉發（選用）
+      - "8555:8555/tcp"                     # WebRTC 即時低延遲預覽
+      - "8555:8555/udp"
+    environment:
+      - TZ=${TZ:-Asia/Taipei}
+      - FRIGATE_TAPO_IP=${FRIGATE_TAPO_IP}
+      - FRIGATE_TAPO_USER=${FRIGATE_TAPO_USER}
+      - FRIGATE_TAPO_PASSWORD=${FRIGATE_TAPO_PASSWORD}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      # ⚠️ /config 內含 SQLite 資料庫，務必保留在運算主機本機磁碟，不可放到 SMB/NFS！
+      - ./frigate/config:/config
+      # 錄影與截圖媒體目錄：可透過 .env 的 FRIGATE_MEDIA_PATH 指向已掛載的 QNAP TS-131P 資料夾
+      # （例如 Linux 的 /mnt/qnap-pet 或 Windows 的 Z:/PetMonitor）
+      - ${FRIGATE_MEDIA_PATH:-./frigate/media}:/media/frigate
+      # [選配] 若在 Linux 主機想讓 Docker 直接掛載 QNAP TS-131P NFS，可將上行改為 qnap_media:/media/frigate 並取消檔尾 volumes 註解
+      - type: tmpfs
+        target: /tmp/cache
+        tmpfs:
+          size: 512000000 # 512MB RAM 快取，減少 NAS 硬碟讀寫損耗
+    # --------------------------------------------------------------------------
+    # [進階選配] 若你的 NAS 為 Intel CPU（如 Synology DS220+/DS920+/QNAP Intel 機型）
+    # 可取消下方 devices 註解，並在 frigate/config/config.yml 啟用 hwaccel_args
+    # --------------------------------------------------------------------------
+    # devices:
+    #   - /dev/dri/renderD128:/dev/dri/renderD128
+    #   # 若有外接 Google Coral USB TPU，取消下行註解：
+    #   # - /dev/bus/usb:/dev/bus/usb
+    networks:
+      - pet-monitor-net
+
+  # ----------------------------------------------------------------------------
+  # 3. Pet Telegram Bot（即時推播截圖/短片、活動統計、互動指令）
+  # ----------------------------------------------------------------------------
+  pet-bot:
+    build:
+      context: ./bot
+      dockerfile: Dockerfile
+    container_name: pet-telegram-bot
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+      - frigate
+    environment:
+      - TZ=${TZ:-Asia/Taipei}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - TELEGRAM_ALLOWED_CHAT_IDS=${TELEGRAM_ALLOWED_CHAT_IDS:-}
+      - MQTT_HOST=mosquitto
+      - MQTT_PORT=1883
+      - FRIGATE_URL=http://frigate:5000
+      - FRIGATE_PUBLIC_URL=${FRIGATE_PUBLIC_URL:-}
+      - DEFAULT_CAMERA=${DEFAULT_CAMERA:-living_room_cam}
+      - PET_LABELS=${PET_LABELS:-cat,dog}
+      - MIN_CONFIDENCE=${MIN_CONFIDENCE:-0.60}
+      - WATCH_ZONES=${WATCH_ZONES:-}
+      - ZONE_DISPLAY_NAMES=${ZONE_DISPLAY_NAMES:-litter_box:貓砂盆,food_bowl:飯碗區,sofa:沙發區,water_fountain:飲水機}
+      - LABEL_DISPLAY_NAMES=${LABEL_DISPLAY_NAMES:-cat:貓咪,dog:狗狗,bird:鳥寶}
+      - NOTIFY_COOLDOWN_SECONDS=${NOTIFY_COOLDOWN_SECONDS:-60}
+      - AUTO_SEND_CLIP=${AUTO_SEND_CLIP:-true}
+      - MIN_CLIP_DURATION_SECONDS=${MIN_CLIP_DURATION_SECONDS:-2}
+      - CLIP_FETCH_DELAY_SECONDS=${CLIP_FETCH_DELAY_SECONDS:-4}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - GEMINI_FILTER_FALSE_POSITIVES=${GEMINI_FILTER_FALSE_POSITIVES:-true}
+      - DB_PATH=/app/data/pet_events.db
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    volumes:
+      - ./bot/data:/app/data
+    networks:
+      - pet-monitor-net
+
+networks:
+  pet-monitor-net:
+    driver: bridge
+
+# ------------------------------------------------------------------------------
+# [選配] Linux 主機直接以 NFS 掛載 QNAP TS-131P 共享資料夾範例：
+# （先於 QNAP 控制台 -> 網路與檔案服務 -> Win/Mac/NFS/WebDAV 啟用 NFS，
+#   並在共享資料夾 PetMonitor 的 NFS 主機存取權限允許本主機 IP）
+# ------------------------------------------------------------------------------
+# volumes:
+#   qnap_media:
+#     driver: local
+#     driver_opts:
+#       type: nfs
+#       o: "addr=192.168.1.50,rw,nolock,soft,timeo=600"
+#       device: ":/PetMonitor"
