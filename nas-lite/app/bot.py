@@ -15,9 +15,23 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Coroutine
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from app.config import BaseSettings, LiteConfigStore, ZoneRect, resolve_tz
 from app.media import (
@@ -438,46 +452,101 @@ class LitePetMonitorBot:
         )
         return text, kb
 
+    def _main_icon_keyboard(self) -> ReplyKeyboardMarkup:
+        """常駐於 Telegram 底部的 3x3 ICON 圖示選單（免打指令直接點）。"""
+        mute_btn = "🔔 恢復通知" if self.is_muted() else "🔕 靜音 30 分"
+        return ReplyKeyboardMarkup(
+            [
+                [
+                    KeyboardButton("📸 即時畫面"),
+                    KeyboardButton("🎬 錄製短片"),
+                    KeyboardButton("🕹️ 轉動鏡頭"),
+                ],
+                [
+                    KeyboardButton("🐶 今日紀錄"),
+                    KeyboardButton("⚙️ 設定中心"),
+                    KeyboardButton(mute_btn),
+                ],
+                [
+                    KeyboardButton("🩺 系統狀態"),
+                    KeyboardButton("👨‍👩‍👧 家人共用"),
+                    KeyboardButton("🔄 線上更新"),
+                ],
+            ],
+            resize_keyboard=True,
+            is_persistent=True,
+            input_field_placeholder="直接點下方 ICON 快捷選單操作 👇",
+        )
+
     # ------------------------------------------------------------------
     # Telegram 指令
     # ------------------------------------------------------------------
 
     @_authorized_only
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "寵物"
         text = (
-            "🐾 <b>Tapo × QNAP TS-131P 本機直跑寵物監控已就緒</b>\n\n"
-            "全部操作與更新皆在 Telegram 完成：\n"
-            "• /snap — 立即查看即時畫面\n"
-            "• /clip — 立即錄製或重看最新短片\n"
-            "• /today — 查看今日寵物活動統計\n"
-            "• /ptz — 控制 Tapo 雲台上下左右旋轉\n"
-            "• /settings — 全按鈕設定中心（靈敏度/冷卻/短片/區域）\n"
-            "• /update — 一鍵檢查並更新至 GitHub 最新版\n"
-            "• /daily 21:00 — 設定每日定時日報\n"
-            "• /members / /addmember — 管理家人 iPhone 共用\n"
-            "• /setzone — 自訂畫面區域座標\n"
-            "• /setpets — 自訂鎖定辨識的狗狗名稱與毛色特徵\n"
-            "• /setkey — 設定 Gemini API Key\n"
-            "• /status — 檢查 NAS 與 Tapo 連線狀態"
-        )
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("📸 即時畫面", callback_data="snap"),
-                    InlineKeyboardButton("🎬 錄製短片", callback_data="rec_now"),
-                ],
-                [
-                    InlineKeyboardButton("📊 今日統計", callback_data="today"),
-                    InlineKeyboardButton("🕹️ 旋轉鏡頭", callback_data="ptz_menu"),
-                ],
-                [
-                    InlineKeyboardButton("⚙️ 設定中心", callback_data="cfg:main"),
-                    InlineKeyboardButton("🔄 檢查更新", callback_data="upd:check"),
-                ],
-            ]
+            "🐾 <b>Tapo × QNAP TS-131P 寵物監控已就緒</b>\n"
+            f"🎯 目前鎖定辨識：<b>{html.escape(pets_str)}</b>\n\n"
+            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能即時看畫面、錄短片、轉鏡頭、調設定與更新！"
         )
         if update.message:
-            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            await update.message.reply_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_icon_keyboard(),
+            )
+
+    @_authorized_only
+    async def handle_icon_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.message.text:
+            return
+        label = update.message.text.strip()
+        chat_id = update.effective_chat.id  # type: ignore[union-attr]
+
+        if label == "📸 即時畫面":
+            await self._send_snap(chat_id)
+        elif label == "🎬 錄製短片":
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"🎥 立即錄 {self.cfg.clip_duration_seconds} 秒新短片",
+                            callback_data="rec_now",
+                        )
+                    ],
+                    [InlineKeyboardButton("📂 重看最近一次短片", callback_data="last_clip")],
+                ]
+            )
+            await update.message.reply_text(
+                "🎬 <b>選擇短片操作</b>", parse_mode=ParseMode.HTML, reply_markup=kb
+            )
+        elif label == "🕹️ 轉動鏡頭":
+            await self.cmd_ptz(update, context)
+        elif label == "🐶 今日紀錄":
+            await self.cmd_today(update, context)
+        elif label == "⚙️ 設定中心":
+            await self.cmd_settings(update, context)
+        elif label == "🔕 靜音 30 分":
+            self._muted_until = time.time() + 30 * 60
+            until_str = datetime.fromtimestamp(self._muted_until, tz=self.tz).strftime("%H:%M")
+            await update.message.reply_text(
+                f"🔕 已暫停推播 <b>30 分鐘</b>（至 {until_str}），點「🔔 恢復通知」可隨時解除。",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_icon_keyboard(),
+            )
+        elif label == "🔔 恢復通知":
+            self._muted_until = 0.0
+            await update.message.reply_text(
+                "🔔 已恢復即時推播通知！",
+                reply_markup=self._main_icon_keyboard(),
+            )
+        elif label == "🩺 系統狀態":
+            await self.cmd_status(update, context)
+        elif label == "👨‍👩‍👧 家人共用":
+            await self.cmd_members(update, context)
+        elif label == "🔄 線上更新":
+            await self.cmd_update(update, context)
 
     @_authorized_only
     async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -841,6 +910,22 @@ class LitePetMonitorBot:
             await q.answer("開始錄製短片...")
             await self._app.bot.send_message(chat_id=cid, text=f"🎬 正在錄製 {self.cfg.clip_duration_seconds} 秒短片...")  # type: ignore[union-attr]
             asyncio.create_task(self._record_and_send_clip(None, "手動錄製", "", target_chat_id=cid))
+        elif data == "last_clip":
+            await q.answer("查詢最新短片...")
+            latest = self.storage.get_latest_clip()
+            if not latest or not Path(latest.clip_path).exists():
+                await self._app.bot.send_message(chat_id=cid, text="📭 目前還沒有已存的短片，點「🎥 立即錄新短片」即可現拍一段！")  # type: ignore[union-attr]
+            else:
+                p = Path(latest.clip_path)
+                buf = io.BytesIO(p.read_bytes())
+                buf.name = p.name
+                await self._app.bot.send_video(  # type: ignore[union-attr]
+                    chat_id=cid,
+                    video=buf,
+                    caption=f"🎬 最近一次短片：<code>{html.escape(p.name)}</code>",
+                    parse_mode=ParseMode.HTML,
+                    supports_streaming=True,
+                )
         elif data == "today":
             await q.answer()
             await self._app.bot.send_message(  # type: ignore[union-attr]
@@ -963,24 +1048,40 @@ class LitePetMonitorBot:
     async def _post_init(self, app: Application) -> None:
         await app.bot.set_my_commands(
             [
-                BotCommand("snap", "立即查看即時畫面"),
-                BotCommand("clip", "觀看或錄製短片"),
-                BotCommand("today", "查看今日寵物統計"),
-                BotCommand("settings", "開啟設定中心"),
-                BotCommand("update", "從 GitHub 一鍵更新"),
-                BotCommand("ptz", "旋轉 Tapo 雲台鏡頭"),
-                BotCommand("daily", "設定每日定時日報"),
-                BotCommand("members", "管理 iPhone 家人共用"),
-                BotCommand("setzone", "新增自訂監控區域"),
-                BotCommand("setpets", "自訂鎖定辨識的狗狗名稱與特徵"),
-                BotCommand("setkey", "設定 Gemini API Key"),
-                BotCommand("mute", "暫停推播通知"),
-                BotCommand("unmute", "恢復推播通知"),
-                BotCommand("status", "檢查系統狀態"),
+                BotCommand("start", "🐾 顯示底部 ICON 快捷選單"),
+                BotCommand("snap", "📸 立即查看即時畫面"),
+                BotCommand("clip", "🎬 觀看或錄製短片"),
+                BotCommand("today", "🐶 查看今日白狗/黃狗統計"),
+                BotCommand("settings", "⚙️ 開啟設定中心"),
+                BotCommand("ptz", "🕹️ 旋轉 Tapo 雲台鏡頭"),
+                BotCommand("setpets", "🏷️ 更改鎖定辨識的狗狗名稱"),
+                BotCommand("daily", "📅 設定每日定時日報"),
+                BotCommand("members", "👨‍👩‍👧 管理 iPhone 家人共用"),
+                BotCommand("setzone", "📍 新增自訂監控區域"),
+                BotCommand("setkey", "🤖 設定 Gemini API Key"),
+                BotCommand("mute", "🔕 暫停推播通知"),
+                BotCommand("unmute", "🔔 恢復推播通知"),
+                BotCommand("update", "🔄 從 GitHub 一鍵更新"),
+                BotCommand("status", "🩺 檢查系統狀態"),
             ]
         )
         self._monitor_task = asyncio.create_task(self._motion_monitor_loop())
         self._daily_task = asyncio.create_task(self._daily_report_loop())
+
+        icon_flag = Path(self.settings.data_dir) / ".icon_menu_v1_sent"
+        if not icon_flag.exists():
+            icon_flag.parent.mkdir(parents=True, exist_ok=True)
+            icon_flag.write_text("ok", encoding="utf-8")
+            for cid in list(self.cfg.allowed_chat_ids):
+                try:
+                    await app.bot.send_message(
+                        chat_id=cid,
+                        text="🐾 <b>底部 ICON 快捷選單已上線！</b>\n以後不用再打指令，直接點下方圖示按鈕即可操作 👇",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._main_icon_keyboard(),
+                    )
+                except Exception:
+                    pass
 
         just_updated = self.updater.consume_just_updated_notice()
         if just_updated:
@@ -1032,4 +1133,7 @@ class LitePetMonitorBot:
         ]:
             app.add_handler(CommandHandler(name, handler))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
+        app.add_handler(
+            MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_icon_menu)
+        )
         app.run_polling(allowed_updates=Update.ALL_TYPES)
