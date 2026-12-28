@@ -1,79 +1,64 @@
 # 🐾 Tapo 監視器 × QNAP TS-131P × Gemini AI × Telegram 寵物監控系統
 
-這是一套專為 **TP-Link Tapo 旋轉機（C200 / C210 / C220 / C225）**、**QNAP TS-131P NAS（作為錄影儲存空間）** 與 **iPhone Telegram 共用** 打造的智慧寵物監控系統。
+這是一套專為 **TP-Link Tapo 旋轉機（C200 / C210 / C220 / C225）**、**QNAP TS-131P NAS** 與 **iPhone Telegram 共用** 打造的寵物監控系統。
 
-✨ **一次點兩下完成初始安裝，之後所有設定調整與系統更新全部在 Telegram 裡完成！**
+✨ **直接在 QNAP TS-131P 本機執行，零額外電腦！一次一鍵設定後，所有日常調整與程式更新全都在 Telegram 完成！**
 
 ---
 
-## 🚀 3 分鐘一鍵完成所有設定
+## ⭐ 主推模式：直接跑在 QNAP TS-131P 本機（`nas-lite/`）
 
-只要在跑 Docker 的電腦（Windows / Mac / Linux / 樹莓派）執行一次一鍵精靈，就會自動問答產生 `.env`、測試 Tapo 與 Telegram 連線並啟動所有容器：
+因為 **QNAP TS-131P** 為 32 位元 ARMv7 + 1 GB RAM（無法跑 Frigate），我們專門打造了極輕量的 **`nas-lite/`** 版本：
+- **免 Frigate、免 OpenCV / NumPy**：用 `ffmpeg` 每秒 1 幀灰階比對做區域動態偵測，**記憶體僅佔 ~45 MB、CPU < 10%**。
+- **影像零轉碼錄影（`-c:v copy -c:a aac`）**：MP4 短片直接存於 TS-131P 硬碟（支援 iPhone Telegram 播放 + **QNAP Qfile Pro** 遠端瀏覽 + 自動清理過期舊檔）。
+- **Gemini Vision 行為辨識**：動態觸發後送截圖給 `gemini-2.5-flash` 判斷「貓／狗在做什麼（吃飯、上貓砂盆、睡覺）」並過濾人影／光影誤報，**完全不吃 TS-131P 算力**。
+- **直連 Tapo ONVIF 雲台旋轉（`/ptz`）** + **Telegram 全設定中心（`/settings`）** + **GitHub 一鍵熱更新（`/update`）**。
 
-- **Windows**：直接滑鼠點兩下 **`setup.bat`**
-- **Linux / macOS / 樹莓派**：執行 **`chmod +x setup.sh && ./setup.sh`**
+### 🚀 QNAP TS-131P 一鍵安裝步驟
 
-精靈會引導你輸入：
-1. **Tapo 監視器 IP、攝影機帳號與密碼**（自動測試 RTSP 554 埠）
-2. **Telegram Bot Token 與 Chat ID**（自動驗證 Bot 是否有效）
-3. **Gemini API Key（選填）與每日定時日報時間**（例如 `21:00`）
-4. **QNAP TS-131P 掛載路徑**（如 Windows `Z:/` 或 Linux `/mnt/qnap-pet`，按 Enter 先存本機）
-5. **GitHub 儲存庫資訊**（用於 Telegram `/update` 一鍵線上更新）
+1. 將此專案的 **`nas-lite`** 資料夾放進 TS-131P 共享資料夾（例如 `/share/PetMonitor/nas-lite`）。
+2. 用電腦終端機 SSH 連進你的 TS-131P（`ssh admin@<你的NAS_IP>`），執行一行一鍵精靈：
+   ```sh
+   cd /share/PetMonitor/nas-lite
+   sh qnap_setup.sh
+   ```
+3. 依照中文提示輸入 Tapo IP/帳密、Telegram Bot Token/Chat ID、Gemini API Key（選填）與每日日報時間。
+4. 選擇執行模式：
+   - **`1` — Entware 原生背景服務（強烈推薦給 1 GB RAM 的 TS-131P！）**：自動安裝 `python3`、`ffmpeg` 並以背景守護程序啟動（僅佔 ~45 MB RAM）。
+   - **`2` — QNAP Container Station（ARMv7 Docker）**：若已安裝 Container Station 也可選此模式，或直接將 `nas-lite/docker-compose.qnap-armv7.yml` 匯入 Container Station。
+5. 打開 **iPhone Telegram** 對你的 Bot 傳送 `/start` 或 `/settings` 即可開始使用！
 
 ---
 
 ## 📱 所有設定與更新，全都在 Telegram 完成
 
-系統啟動後，**不需要再回電腦改設定檔或下指令**，直接用 iPhone Telegram 操作即可：
-
 | Telegram 指令 | 功能說明 |
 | :--- | :--- |
-| **`/settings`** | **全按鈕互動設定中心**：即時切換自動短片、防洗版冷卻秒數（15~300秒）、AI 信心度、追蹤寵物種類、監控區域過濾、AI 防誤報開關、重啟 Frigate（立即生效並永久保存） |
-| **`/update`** | **GitHub 一鍵雲端更新**：檢查 `s1r2x3-lab/tapo-pet-monitor` 最新版本，點按鈕自動下載並先做 Python 語法安全驗證，通過後自動重啟並回報「更新完成」 |
-| **`/daily 21:00`** | 設定每天晚上 9 點自動傳送今日寵物活動與 AI 行為日報（輸入 `/daily off` 關閉） |
-| **`/addmember ID`** | 立即將家人的 iPhone（或家庭群組）加入授權名單，免重啟立即共用；`/members` 查看名單、`/removemember ID` 移除 |
-| **`/setzone key:中文`** | 新增或修改自訂區域的中文顯示名稱（例：`/setzone balcony:陽台區`） |
-| **`/setkey API_KEY`** | 在 Telegram 直接啟用或更換 Gemini API Key（機器人會自動刪除你的原訊息以保護金鑰安全） |
-| **`/snap`** / **`/clip`** | 立即擷取監視器即時畫面 ／ 取得最近一次寵物活動短片 |
-| **`/today`** | 立即查看今日各區域進出次數、停留時間與 AI 行為紀錄（吃飯／上貓砂盆／睡覺等） |
-| **`/ptz`** | 透過方向鍵或預設點遠端旋轉 Tapo 雲台鏡頭（需開啟 `config.yml` 的 `onvif` 區塊） |
-| **`/mute [分鐘]`** / **`/unmute`** | 暫停或恢復通知（靜音期間仍持續記錄統計） |
-| **`/status`** | 一鍵檢查 Frigate、MQTT、Gemini AI 與鏡頭狀態 |
+| **`/settings`** | **全按鈕互動設定中心**：即時調整靈敏度、冷卻秒數、短片秒數、自動錄影開關、AI 防誤報開關、監控區域（立即生效、重開機不遺失） |
+| **`/update`** | **GitHub 一鍵雲端更新**：檢查 `s1r2x3-lab/tapo-pet-monitor` 最新版，先做 Python 語法安全驗證，通過後自動重啟並通知「更新完成」 |
+| **`/snap`** / **`/clip`** | 立即擷取即時畫面 ／ 觀看最新或立即錄製一段短片 |
+| **`/today`** | 查看今日寵物活動次數、各區域統計與 AI 行為紀錄 |
+| **`/ptz`** | 方向鍵遠端旋轉 Tapo 雲台鏡頭 |
+| **`/daily 21:00`** | 設定每天定時自動傳送寵物活動日報（`/daily off` 關閉） |
+| **`/addmember ID`** | 立即將家人 iPhone 或家庭群組加入授權名單；`/members` 查看、`/removemember ID` 移除 |
+| **`/setzone`** | 在 Telegram 自訂監控區域，例：`/setzone litter_box:貓砂盆 0,50,40,100` |
+| **`/setkey API_KEY`** | 在 Telegram 直接填入或更換 Gemini API Key（原訊息會自動刪除保護金鑰） |
+| **`/mute [分鐘]`** / **`/unmute`** | 暫停或恢復通知（靜音期間仍記錄統計） |
+| **`/status`** | 檢查 Tapo 串流、Gemini AI 與錄影狀態 |
 
 ---
 
-## 🏗️ 系統架構（專為 QNAP TS-131P 最佳化）
+## 💻 進階備選：64 位元主機 + Frigate NVR 模式（根目錄）
 
-> 💡 QNAP **TS-131P** 為 32 位元 ARMv7 + 1 GB RAM，因此將 AI 運算放在 64 位元主機（電腦 / Mini PC / 樹莓派），讓 TS-131P 專職當穩定的錄影與截圖儲存空間。
-
-```mermaid
-flowchart LR
-    Tapo["TP-Link Tapo 旋轉機\n(RTSP stream1+stream2 / ONVIF)"] --> Frigate["運算主機：Frigate NVR\n(PC / Mini PC / 樹莓派)"]
-    Frigate -->|SMB / NFS 存錄影與截圖| QNAP["QNAP TS-131P NAS\n(/PetMonitor 共享資料夾)"]
-    Frigate -->|frigate/events| MQTT["Mosquitto MQTT"]
-    MQTT --> Bot["Pet Telegram Bot\n(動態設定中心 + 線上熱更新)"]
-    Bot <-->|選配：行為判讀 & 防誤報| Gemini["Gemini Vision API\n(gemini-2.5-flash)"]
-    Bot <-->|即時推播、設定與更新| iPhone["iPhone Telegram\n(個人或家庭群組)"]
-    Bot -.->|一鍵檢查與套用更新| GitHub["GitHub Repository"]
-    QNAP -.->|瀏覽歷史錄影| Qfile["iPhone Qfile Pro App"]
-```
-
----
-
-## 📋 事前準備清單
-
-1. **Tapo App**：裝置設定 → 進階設定 → **攝影機帳號**，建立專屬帳密（密碼請避開 `@ : / # ? %`），並記下攝影機區網 IP。
-2. **QNAP TS-131P**：建立共享資料夾 `PetMonitor`，掛載到運算主機（Windows 對應成 `Z:` 或 Linux 掛載至 `/mnt/qnap-pet`）。iPhone 可安裝 **QNAP Qfile Pro** 瀏覽歷史影片。
-   - ⚠️ `frigate/config`（SQLite 資料庫）會自動留在運算主機本機，不會放到 SMB/NFS，避免資料庫損毀。
-3. **Telegram**：向 `@BotFather` 申請 Bot Token，向 `@userinfobot` 取得 Chat ID，並先對新 Bot 按一次 **Start**。
-4. **畫定區域（一次性）**：啟動後開瀏覽器至 `http://<主機IP>:5000` → **Settings → Masks / Zones Editor** 框出 `litter_box`、`food_bowl`、`sofa`，之後要在 Telegram 篩選區域只要點 `/settings` → `📍 監控區域` 即可！
-5. **Private GitHub 線上更新提示**：若此 Repo 維持 Private，請到 GitHub → Settings → Developer settings → Fine-grained tokens 產生一組僅勾選此 Repo `Contents: Read-only` 的 Token，填入 `setup` 精靈或 `.env` 的 `GITHUB_TOKEN`，即可在 Telegram 一鍵 `/update`！若將 Repo 設為 Public 則無需 Token。
+若未來升級成 64 位元 x86/ARM64 NAS，或有另一台 PC / Mini PC / 樹莓派想搭配本地 Frigate NVR AI 偵測（並把 TS-131P 當 SMB/NFS 錄影硬碟）：
+- **Windows**：點兩下根目錄 **`setup.bat`**
+- **Linux / macOS / 樹莓派**：執行 **`./setup.sh`**
 
 ---
 
 ## 🧪 本機測試
 
 ```bash
-cd bot
-python -m unittest discover -s tests -v
+cd nas-lite && python -m unittest discover -s tests -v
+cd ../bot && python -m unittest discover -s tests -v
 ```

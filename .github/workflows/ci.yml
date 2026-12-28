@@ -18,8 +18,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run unit tests & syntax check
-        working-directory: bot
+      - name: Run full & nas-lite unit tests
         run: |
-          python -m unittest discover -s tests -v
-          python -m py_compile app/*.py
+          cd bot && python -m unittest discover -s tests -v && python -m py_compile app/*.py
+          cd ../nas-lite && python -m unittest discover -s tests -v && python -m py_compile app/*.py

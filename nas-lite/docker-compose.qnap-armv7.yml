@@ -1,0 +1,23 @@
+# ==============================================================================
+# QNAP TS-131P（ARMv7 32-bit + 1GB RAM）專用 Container Station Compose 檔
+# 記憶體限制 256MB，零 Frigate、零 OpenCV，僅單一極輕量容器即可穩定運作
+# ==============================================================================
+services:
+  tapo-pet-nas-lite:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tapo-pet-nas-lite
+    restart: unless-stopped
+    mem_limit: 256m
+    env_file:
+      - .env
+    environment:
+      - CLIPS_DIR=/app/clips
+      - DATA_DIR=/app/data
+    volumes:
+      # 掛載 app 目錄，讓 Telegram /update 線上更新在重啟後持久化生效
+      - ./app:/app/app
+      - ./data:/app/data
+      # 錄影與短片直接存到 QNAP 共享資料夾（iPhone Qfile Pro 可隨時瀏覽）
+      - ${QNAP_CLIPS_HOST_PATH:-./clips}:/app/clips

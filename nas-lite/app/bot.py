@@ -1,0 +1,944 @@
+"""QNAP TS-131P 本機直跑版 Telegram 寵物監控機器人（全設定與更新在 Telegram 完成）。"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import io
+import logging
+import os
+import re
+import time
+from collections import Counter
+from datetime import datetime
+from functools import wraps
+from pathlib import Path
+from typing import Any, Callable, Coroutine
+
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+
+from app.config import BaseSettings, LiteConfigStore, ZoneRect, resolve_tz
+from app.media import (
+    MAX_TELEGRAM_VIDEO_BYTES,
+    LiteGeminiAnalyzer,
+    TapoMediaClient,
+    TapoOnvifPtzClient,
+)
+from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion
+from app.storage import LiteEventRecord, LiteEventStorage
+from app.updater import LiteGitHubUpdater
+
+logger = logging.getLogger(__name__)
+HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _authorized_only(
+    func: Callable[..., Coroutine[Any, Any, None]],
+) -> Callable[..., Coroutine[Any, Any, None]]:
+    @wraps(func)
+    async def wrapper(
+        self: "LitePetMonitorBot", update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        chat = update.effective_chat
+        if chat is None or chat.id not in self.store.config.allowed_chat_ids:
+            if update.message:
+                await update.message.reply_text("⛔ 權限不足：此機器人僅限授權家庭成員使用。")
+            elif update.callback_query:
+                await update.callback_query.answer("⛔ 權限不足", show_alert=True)
+            return
+        await func(self, update, context)
+
+    return wrapper
+
+
+class LitePetMonitorBot:
+    def __init__(self, settings: BaseSettings) -> None:
+        self.settings = settings
+        self.tz = resolve_tz(settings.tz)
+        self.store = LiteConfigStore(settings)
+        self.storage = LiteEventStorage(str(Path(settings.data_dir) / "lite_events.db"), settings.tz)
+        self.media = TapoMediaClient(settings)
+        self.ptz = TapoOnvifPtzClient(settings)
+        self.analyzer = LiteGeminiAnalyzer(self.store.config.gemini_api_key, settings.gemini_model)
+        self.updater = LiteGitHubUpdater(
+            repo=settings.github_repo,
+            branch=settings.github_branch,
+            token=settings.github_token,
+            state_file=Path(settings.data_dir) / "update_state.json",
+        )
+
+        self._app: Application | None = None
+        self._monitor_task: asyncio.Task[None] | None = None
+        self._daily_task: asyncio.Task[None] | None = None
+        self._stream_connected = False
+        self._muted_until = 0.0
+        self._last_alert_ts = 0.0
+        self._recording_lock = asyncio.Lock()
+        self._last_daily_sent = ""
+
+    @property
+    def cfg(self):
+        return self.store.config
+
+    def is_muted(self) -> bool:
+        return time.time() < self._muted_until
+
+    # ------------------------------------------------------------------
+    # 背景 1-FPS 極輕量 FFmpeg 串流動態偵測迴圈
+    # ------------------------------------------------------------------
+
+    async def _motion_monitor_loop(self) -> None:
+        stream_url = self.settings.rtsp_url("stream2")
+        while True:
+            proc: asyncio.subprocess.Process | None = None
+            try:
+                cmd = [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-rtsp_transport",
+                    "tcp",
+                    "-i",
+                    stream_url,
+                    "-vf",
+                    f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "gray",
+                    "pipe:1",
+                ]
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                assert proc.stdout is not None
+                prev_frame: bytes | None = None
+                self._stream_connected = True
+                logger.info("已連上 Tapo 子串流，開始 1-FPS 輕量寵物動態偵測。")
+
+                while True:
+                    try:
+                        frame = await asyncio.wait_for(
+                            proc.stdout.readexactly(FRAME_BYTES), timeout=20.0
+                        )
+                    except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+                        break
+
+                    if prev_frame is not None:
+                        match = evaluate_motion(
+                            prev_frame,
+                            frame,
+                            threshold=self.cfg.motion_threshold,
+                            zones=self.cfg.zones,
+                            watch_zones=self.cfg.watch_zones,
+                        )
+                        if match is not None:
+                            now = time.time()
+                            if (now - self._last_alert_ts) >= self.cfg.cooldown_seconds:
+                                self._last_alert_ts = now
+                                asyncio.create_task(
+                                    self._handle_motion_trigger(
+                                        match.triggered_zones, match.max_ratio
+                                    )
+                                )
+                    prev_frame = frame
+            except asyncio.CancelledError:
+                if proc and proc.returncode is None:
+                    proc.kill()
+                break
+            except Exception as exc:
+                logger.warning("Tapo 串流監控發生異常，5 秒後自動重連：%s", exc)
+            finally:
+                self._stream_connected = False
+                if proc and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+            await asyncio.sleep(5.0)
+
+    async def _handle_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
+        if self._app is None:
+            return
+        try:
+            image_bytes = await self.media.capture_snapshot("stream1")
+        except Exception as exc:
+            logger.warning("動態觸發後抓取截圖失敗：%s", exc)
+            return
+
+        zone_names = [
+            self.cfg.zones[k].name if k in self.cfg.zones else k for k in zone_keys
+        ]
+        zone_hint = "、".join(zone_names)
+
+        pet_type = "寵物動態"
+        activity = ""
+        summary = ""
+        if self.analyzer.enabled:
+            vision = await self.analyzer.analyze(image_bytes, zone_hint=zone_hint)
+            if vision is not None:
+                if not vision.has_pet and self.cfg.gemini_filter_pets_only:
+                    logger.info("Gemini 判定無寵物（%s），已過濾誤報。", vision.summary)
+                    return
+                pet_type = vision.pet_type or "寵物"
+                activity = vision.activity
+                summary = vision.summary
+
+        now_ts = time.time()
+        event_id = self.storage.add_event(
+            timestamp=now_ts,
+            pet_type=pet_type,
+            zones=zone_names,
+            activity=activity,
+            summary=summary,
+        )
+
+        if self.is_muted():
+            return
+
+        time_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M:%S")
+        title = (
+            f"🐾 <b>偵測到{html.escape(pet_type)}於【{html.escape(zone_hint)}】活動</b>"
+            if zone_hint
+            else f"🐾 <b>偵測到{html.escape(pet_type)}活動！</b>"
+        )
+        lines = [title, f"🕒 時間：{time_str}　📈 動態幅度：{ratio * 100:.1f}%"]
+        if activity or summary:
+            ai_text = " — ".join(
+                p for p in [f"<b>{html.escape(activity)}</b>" if activity else "", html.escape(summary)] if p
+            )
+            lines.append(f"🤖 AI 行為：{ai_text}")
+        caption = "\n".join(lines)
+
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🎬 立即錄短片", callback_data="rec_now"),
+                    InlineKeyboardButton("📸 即時畫面", callback_data="snap"),
+                ],
+                [
+                    InlineKeyboardButton("🔕 靜音 30 分鐘", callback_data="mute:30"),
+                    InlineKeyboardButton("⚙️ 設定", callback_data="cfg:main"),
+                ],
+            ]
+        )
+
+        for cid in list(self.cfg.allowed_chat_ids):
+            buf = io.BytesIO(image_bytes)
+            buf.name = f"pet_{event_id}.jpg"
+            try:
+                await self._app.bot.send_photo(
+                    chat_id=cid,
+                    photo=buf,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+            except Exception:
+                logger.exception("傳送截圖至 chat_id=%s 失敗", cid)
+
+        if self.cfg.auto_record_clip:
+            asyncio.create_task(self._record_and_send_clip(event_id, pet_type, zone_hint))
+
+    async def _record_and_send_clip(
+        self, event_id: int | None, pet_type: str, zone_hint: str, target_chat_id: int | None = None
+    ) -> None:
+        if self._app is None or self._recording_lock.locked():
+            return
+        async with self._recording_lock:
+            try:
+                clip_path = await self.media.record_clip(self.cfg.clip_duration_seconds)
+            except Exception as exc:
+                logger.warning("錄製短片失敗：%s", exc)
+                if target_chat_id:
+                    await self._app.bot.send_message(
+                        chat_id=target_chat_id, text=f"❌ 錄製短片失敗：{exc}"
+                    )
+                return
+
+            if event_id:
+                self.storage.update_clip_path(event_id, str(clip_path))
+
+            size = clip_path.stat().st_size
+            recipients = [target_chat_id] if target_chat_id else list(self.cfg.allowed_chat_ids)
+            zone_label = f"（{html.escape(zone_hint)}）" if zone_hint else ""
+            caption = (
+                f"🎬 <b>{html.escape(pet_type)}短片</b>{zone_label}\n"
+                f"⏱ 長度：{self.cfg.clip_duration_seconds} 秒　💾 已存於 NAS：<code>{html.escape(clip_path.name)}</code>"
+            )
+            if size > MAX_TELEGRAM_VIDEO_BYTES:
+                for cid in recipients:
+                    await self._app.bot.send_message(
+                        chat_id=cid,
+                        text=f"{caption}\n⚠️ 檔案超過 Telegram 50 MB 上限，請用 iPhone Qfile Pro 觀看。",
+                        parse_mode=ParseMode.HTML,
+                    )
+                return
+
+            clip_bytes = clip_path.read_bytes()
+            for cid in recipients:
+                buf = io.BytesIO(clip_bytes)
+                buf.name = clip_path.name
+                try:
+                    await self._app.bot.send_video(
+                        chat_id=cid,
+                        video=buf,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        supports_streaming=True,
+                    )
+                except Exception:
+                    logger.exception("傳送短片至 chat_id=%s 失敗", cid)
+
+    async def _daily_report_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(30)
+                target = self.cfg.daily_report_time
+                if not target or not self._app:
+                    continue
+                now = datetime.now(self.tz)
+                today_key = now.strftime("%Y-%m-%d")
+                if now.strftime("%H:%M") == target and self._last_daily_sent != today_key:
+                    self._last_daily_sent = today_key
+                    summary = "🌙 <b>每日定時寵物日報</b>\n\n" + self._format_today(
+                        self.storage.get_today_events(now), now
+                    )
+                    for cid in list(self.cfg.allowed_chat_ids):
+                        await self._app.bot.send_message(
+                            chat_id=cid, text=summary, parse_mode=ParseMode.HTML
+                        )
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("每日日報排程異常")
+
+    def _format_today(self, events: list[LiteEventRecord], now: datetime | None = None) -> str:
+        cur = now.astimezone(self.tz) if now else datetime.now(self.tz)
+        date_str = cur.strftime("%Y-%m-%d")
+        if not events:
+            return f"📊 <b>今日寵物活動統計（{date_str}）</b>\n\n目前還沒有紀錄。"
+
+        pet_counts: Counter[str] = Counter()
+        zone_counts: Counter[str] = Counter()
+        for ev in events:
+            pet_counts[ev.pet_type] += 1
+            for z in ev.zones or ["一般畫面"]:
+                zone_counts[z] += 1
+
+        lines = [
+            f"📊 <b>今日寵物活動統計（{date_str}）</b>",
+            f"總計活動：<b>{len(events)}</b> 次",
+            "",
+            "<b>🐾 類型統計：</b>",
+        ]
+        for k, v in pet_counts.most_common():
+            lines.append(f"• {html.escape(k)}：{v} 次")
+        lines.append("")
+        lines.append("<b>📍 區域統計：</b>")
+        for k, v in zone_counts.most_common():
+            lines.append(f"• {html.escape(k)}：{v} 次")
+        lines.append("")
+        lines.append("<b>🕒 最近 5 筆活動：</b>")
+        for ev in events[:5]:
+            t_str = datetime.fromtimestamp(ev.timestamp, tz=self.tz).strftime("%H:%M")
+            z_str = "、".join(ev.zones) if ev.zones else "全畫面"
+            act = f" — {html.escape(ev.activity)}" if ev.activity else ""
+            lines.append(f"• {t_str} {html.escape(ev.pet_type)} @ {html.escape(z_str)}{act}")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Telegram 設定中心（/settings）
+    # ------------------------------------------------------------------
+
+    def _render_settings(self) -> tuple[str, InlineKeyboardMarkup]:
+        c = self.cfg
+        zones_desc = (
+            "、".join(c.zones[k].name if k in c.zones else k for k in sorted(c.watch_zones))
+            if c.watch_zones
+            else "全畫面偵測"
+        )
+        ai_desc = (
+            f"🟢 開啟（只推寵物：{'開' if c.gemini_filter_pets_only else '關'}）"
+            if self.analyzer.enabled
+            else "⚪ 未啟用（輸入 /setkey 開啟）"
+        )
+        text = (
+            "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
+            "（所有調整皆立即生效並永久保存於 NAS）\n\n"
+            f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>（越低越靈敏）\n"
+            f"• 防洗版冷卻時間：<b>{c.cooldown_seconds} 秒</b>\n"
+            f"• 自動錄製短片：{'🟢 開啟' if c.auto_record_clip else '⚪ 關閉'}（<b>{c.clip_duration_seconds} 秒</b>）\n"
+            f"• 監控區域：{html.escape(zones_desc)}\n"
+            f"• Gemini 行為判讀：{ai_desc}\n"
+            f"• 每日定時日報：{c.daily_report_time or '關閉'}\n"
+            f"• 授權 iPhone / 群組數：<b>{len(c.allowed_chat_ids)}</b>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"🎬 自動錄影：{'開' if c.auto_record_clip else '關'}",
+                        callback_data="cfg:toggle_rec",
+                    ),
+                    InlineKeyboardButton(
+                        f"🤖 AI過濾：{'開' if c.gemini_filter_pets_only else '關'}",
+                        callback_data="cfg:toggle_ai",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton("🎚️ 靈敏度", callback_data="cfg:menu_sens"),
+                    InlineKeyboardButton("⏱️ 冷卻秒數", callback_data="cfg:menu_cd"),
+                    InlineKeyboardButton("🎞️ 短片秒數", callback_data="cfg:menu_len"),
+                ],
+                [
+                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
+                    InlineKeyboardButton("🔄 GitHub 線上更新", callback_data="upd:check"),
+                ],
+            ]
+        )
+        return text, kb
+
+    # ------------------------------------------------------------------
+    # Telegram 指令
+    # ------------------------------------------------------------------
+
+    @_authorized_only
+    async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        text = (
+            "🐾 <b>Tapo × QNAP TS-131P 本機直跑寵物監控已就緒</b>\n\n"
+            "全部操作與更新皆在 Telegram 完成：\n"
+            "• /snap — 立即查看即時畫面\n"
+            "• /clip — 立即錄製或重看最新短片\n"
+            "• /today — 查看今日寵物活動統計\n"
+            "• /ptz — 控制 Tapo 雲台上下左右旋轉\n"
+            "• /settings — 全按鈕設定中心（靈敏度/冷卻/短片/區域）\n"
+            "• /update — 一鍵檢查並更新至 GitHub 最新版\n"
+            "• /daily 21:00 — 設定每日定時日報\n"
+            "• /members / /addmember — 管理家人 iPhone 共用\n"
+            "• /setzone — 自訂畫面區域座標\n"
+            "• /setkey — 設定 Gemini API Key\n"
+            "• /status — 檢查 NAS 與 Tapo 連線狀態"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📸 即時畫面", callback_data="snap"),
+                    InlineKeyboardButton("🎬 錄製短片", callback_data="rec_now"),
+                ],
+                [
+                    InlineKeyboardButton("📊 今日統計", callback_data="today"),
+                    InlineKeyboardButton("🕹️ 旋轉鏡頭", callback_data="ptz_menu"),
+                ],
+                [
+                    InlineKeyboardButton("⚙️ 設定中心", callback_data="cfg:main"),
+                    InlineKeyboardButton("🔄 檢查更新", callback_data="upd:check"),
+                ],
+            ]
+        )
+        if update.message:
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    @_authorized_only
+    async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        text, kb = self._render_settings()
+        if update.message:
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    @_authorized_only
+    async def cmd_snap(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._send_snap(update.effective_chat.id)  # type: ignore[union-attr]
+
+    async def _send_snap(self, chat_id: int) -> None:
+        if self._app is None:
+            return
+        try:
+            img = await self.media.capture_snapshot("stream1")
+            buf = io.BytesIO(img)
+            buf.name = "tapo_live.jpg"
+            await self._app.bot.send_photo(chat_id=chat_id, photo=buf, caption="📸 Tapo 即時畫面")
+        except Exception as exc:
+            await self._app.bot.send_message(chat_id=chat_id, text=f"❌ 擷取即時畫面失敗：{exc}")
+
+    @_authorized_only
+    async def cmd_clip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        if context.args and context.args[0].lower() == "now":
+            await self._app.bot.send_message(chat_id=chat_id, text="🎬 正在錄製最新短片，請稍候...")  # type: ignore[union-attr]
+            asyncio.create_task(self._record_and_send_clip(None, "手動錄製", "", target_chat_id=chat_id))
+            return
+        latest = self.storage.get_latest_clip()
+        if not latest or not Path(latest.clip_path).exists():
+            await self._app.bot.send_message(  # type: ignore[union-attr]
+                chat_id=chat_id,
+                text="📭 尚無已存短片，正在為你即時錄製一段新短片...",
+            )
+            asyncio.create_task(self._record_and_send_clip(None, "手動錄製", "", target_chat_id=chat_id))
+            return
+        p = Path(latest.clip_path)
+        buf = io.BytesIO(p.read_bytes())
+        buf.name = p.name
+        await self._app.bot.send_video(  # type: ignore[union-attr]
+            chat_id=chat_id,
+            video=buf,
+            caption=f"🎬 最近一次短片：<code>{html.escape(p.name)}</code>",
+            parse_mode=ParseMode.HTML,
+            supports_streaming=True,
+        )
+
+    @_authorized_only
+    async def cmd_today(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message:
+            await update.message.reply_text(
+                self._format_today(self.storage.get_today_events()), parse_mode=ParseMode.HTML
+            )
+
+    @_authorized_only
+    async def cmd_ptz(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message:
+            await update.message.reply_text(
+                "🕹️ <b>Tapo 雲台旋轉控制（直連 ONVIF）</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._ptz_kb(),
+            )
+
+    def _ptz_kb(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("⬆️ 上", callback_data="ptz:0:0.5")],
+                [
+                    InlineKeyboardButton("⬅️ 左", callback_data="ptz:-0.5:0"),
+                    InlineKeyboardButton("📸 拍一張", callback_data="snap"),
+                    InlineKeyboardButton("➡️ 右", callback_data="ptz:0.5:0"),
+                ],
+                [InlineKeyboardButton("⬇️ 下", callback_data="ptz:0:-0.5")],
+            ]
+        )
+
+    @_authorized_only
+    async def cmd_mute(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        mins = 30
+        if context.args:
+            try:
+                mins = max(1, min(1440, int(context.args[0])))
+            except ValueError:
+                pass
+        self._muted_until = time.time() + mins * 60
+        until_str = datetime.fromtimestamp(self._muted_until, tz=self.tz).strftime("%H:%M")
+        if update.message:
+            await update.message.reply_text(f"🔕 已靜音 {mins} 分鐘（至 {until_str}），輸入 /unmute 可立即恢復。")
+
+    @_authorized_only
+    async def cmd_unmute(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self._muted_until = 0.0
+        if update.message:
+            await update.message.reply_text("🔔 已恢復寵物即時推播通知！")
+
+    @_authorized_only
+    async def cmd_daily(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        if not context.args:
+            await update.message.reply_text(
+                f"📅 目前每日日報：<b>{self.cfg.daily_report_time or '關閉'}</b>\n用法：<code>/daily 21:00</code> 或 <code>/daily off</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        arg = context.args[0].strip().lower()
+        if arg in {"off", "0", "none", "關閉"}:
+            self.cfg.daily_report_time = ""
+            self.store.save()
+            await update.message.reply_text("🔕 已關閉每日定時日報。")
+            return
+        if not HHMM_PATTERN.match(arg):
+            await update.message.reply_text("❌ 請使用 24 小時制格式，例如 <code>/daily 21:00</code>", parse_mode=ParseMode.HTML)
+            return
+        self.cfg.daily_report_time = arg
+        self.store.save()
+        await update.message.reply_text(f"✅ 已設定每天 <b>{arg}</b> 自動推播寵物日報！", parse_mode=ParseMode.HTML)
+
+    @_authorized_only
+    async def cmd_members(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        rows = [
+            f"• <code>{cid}</code>{'（主管理員）' if cid == self.settings.telegram_chat_id else ''}"
+            for cid in sorted(self.cfg.allowed_chat_ids)
+        ]
+        await update.message.reply_text(
+            "👨‍👩‍👧‍👦 <b>已授權 iPhone / 家庭群組名單</b>\n"
+            + "\n".join(rows)
+            + "\n\n新增：<code>/addmember ID</code>　移除：<code>/removemember ID</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
+    async def cmd_addmember(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not context.args:
+            if update.message:
+                await update.message.reply_text("用法：<code>/addmember 數字ChatID</code>", parse_mode=ParseMode.HTML)
+            return
+        try:
+            cid = int(context.args[0].strip())
+        except ValueError:
+            await update.message.reply_text("❌ Chat ID 須為數字。")
+            return
+        added = self.store.add_member(cid)
+        await update.message.reply_text(
+            f"✅ 已加入授權名單：<code>{cid}</code>" if added else f"ℹ️ <code>{cid}</code> 已在名單中。",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
+    async def cmd_removemember(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not context.args:
+            if update.message:
+                await update.message.reply_text("用法：<code>/removemember 數字ChatID</code>", parse_mode=ParseMode.HTML)
+            return
+        try:
+            cid = int(context.args[0].strip())
+        except ValueError:
+            await update.message.reply_text("❌ Chat ID 須為數字。")
+            return
+        ok = self.store.remove_member(cid)
+        await update.message.reply_text(
+            f"✅ 已移除 <code>{cid}</code>" if ok else "⚠️ 無法移除（找不到或為主管理員）。",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
+    async def cmd_setzone(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        if len(context.args) < 2 or ":" not in context.args[0]:
+            await update.message.reply_text(
+                "📍 <b>自訂監控區域（百分比座標 x1,y1,x2,y2）</b>\n"
+                "範例：<code>/setzone litter_box:貓砂盆 0,50,40,100</code>\n"
+                "（代表畫面左下角：X 從 0%~40%、Y 從 50%~100%）",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        key, name = context.args[0].split(":", 1)
+        try:
+            x1, y1, x2, y2 = [float(v.strip()) / 100.0 for v in context.args[1].split(",")]
+        except Exception:
+            await update.message.reply_text("❌ 座標格式錯誤，請輸入 4 個 0~100 數字，例如 `0,50,40,100`")
+            return
+        zr = ZoneRect(key.strip().lower(), name.strip(), x1, y1, x2, y2)
+        self.store.upsert_zone(zr)
+        await update.message.reply_text(
+            f"✅ 已儲存區域 <b>{html.escape(zr.name)}</b>（<code>{html.escape(zr.key)}</code>），可至 /settings → 監控區域勾選啟用！",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
+    async def cmd_setkey(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        if not context.args:
+            await update.effective_chat.send_message(  # type: ignore[union-attr]
+                "用法：<code>/setkey 你的GEMINI_API_KEY</code> 或 <code>/setkey off</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        val = context.args[0].strip()
+        if val.lower() in {"off", "none", "clear"}:
+            self.cfg.gemini_api_key = ""
+            self.analyzer.api_key = ""
+            self.store.save()
+            await update.effective_chat.send_message("⚪ 已關閉 Gemini AI 行為判讀。")  # type: ignore[union-attr]
+            return
+        self.cfg.gemini_api_key = val
+        self.analyzer.api_key = val
+        self.store.save()
+        await update.effective_chat.send_message("✅ 已更新 Gemini API Key 並啟用寵物行為辨識（原訊息已自動刪除保護）。")  # type: ignore[union-attr]
+
+    @_authorized_only
+    async def cmd_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message:
+            msg = await update.message.reply_text("🔍 正在連線 GitHub 檢查最新版...")
+            await self._send_update_check(update.effective_chat.id, edit_msg=msg)  # type: ignore[union-attr]
+
+    async def _send_update_check(self, chat_id: int, edit_msg: Any = None) -> None:
+        if self._app is None:
+            return
+        try:
+            info = await self.updater.check_update()
+        except Exception as exc:
+            err = f"❌ 檢查更新失敗：<code>{html.escape(str(exc))}</code>"
+            if edit_msg:
+                await edit_msg.edit_text(err, parse_mode=ParseMode.HTML)
+            else:
+                await self._app.bot.send_message(chat_id=chat_id, text=err, parse_mode=ParseMode.HTML)
+            return
+        cur = info.current_sha[:7] if info.current_sha else "初始版"
+        text = (
+            f"🔄 <b>GitHub 線上更新（TS-131P 本機版）</b>\n"
+            f"• 儲存庫：<code>{html.escape(info.repo)}</code>\n"
+            f"• 目前版本：<code>{cur}</code>\n"
+            f"• 最新版本：<code>{info.latest_sha[:7]}</code>\n"
+            f"• 說明：{html.escape(info.commit_message or '(無)')}\n\n"
+            f"{'🆕 <b>發現新版本！</b>' if info.has_update else '✅ 已是最新版本（可強制重新同步）。'}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🚀 立即更新並自動重啟", callback_data=f"upd:apply:{info.latest_sha}")],
+                [InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main")],
+            ]
+        )
+        if edit_msg:
+            await edit_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        else:
+            await self._app.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    async def _apply_update(self, chat_id: int, sha: str) -> None:
+        if self._app is None:
+            return
+        await self._app.bot.send_message(chat_id=chat_id, text="⬇️ 正在下載並進行語法安全驗證...")
+        try:
+            res = await self.updater.download_and_apply(sha)
+        except Exception as exc:
+            await self._app.bot.send_message(
+                chat_id=chat_id,
+                text=f"❌ 更新失敗（原程式未受影響）：<code>{html.escape(str(exc))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await self._app.bot.send_message(
+            chat_id=chat_id,
+            text=f"✅ 已套用 {len(res.updated_files)} 個程式檔（<code>{res.new_sha[:7]}</code>），2 秒後自動重啟生效！",
+            parse_mode=ParseMode.HTML,
+        )
+        await asyncio.sleep(2.0)
+        os._exit(42)
+
+    @_authorized_only
+    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        stream_str = "🟢 串流連線正常" if self._stream_connected else "🟡 連線中 / 重連中"
+        ai_str = f"🟢 已啟用 ({self.settings.gemini_model})" if self.analyzer.enabled else "⚪ 未啟用"
+        lines = [
+            "🩺 <b>QNAP TS-131P 本機直跑系統狀態</b>",
+            f"• Tapo 串流監控：{stream_str}",
+            f"• Tapo 位址：<code>{html.escape(self.settings.tapo_ip)}</code>",
+            f"• Gemini 行為判讀：{ai_str}",
+            f"• 錄影儲存目錄：<code>{html.escape(self.settings.clips_dir)}</code>",
+            f"• 錄影保留天數：{self.settings.retention_days} 天",
+            f"• 每日定時日報：{self.cfg.daily_report_time or '關閉'}",
+        ]
+        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    @_authorized_only
+    async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        q = update.callback_query
+        if q is None or q.data is None or update.effective_chat is None:
+            return
+        cid = update.effective_chat.id
+        data = q.data
+
+        if data == "snap":
+            await q.answer("擷取即時畫面中...")
+            await self._send_snap(cid)
+        elif data == "rec_now":
+            await q.answer("開始錄製短片...")
+            await self._app.bot.send_message(chat_id=cid, text=f"🎬 正在錄製 {self.cfg.clip_duration_seconds} 秒短片...")  # type: ignore[union-attr]
+            asyncio.create_task(self._record_and_send_clip(None, "手動錄製", "", target_chat_id=cid))
+        elif data == "today":
+            await q.answer()
+            await self._app.bot.send_message(  # type: ignore[union-attr]
+                chat_id=cid, text=self._format_today(self.storage.get_today_events()), parse_mode=ParseMode.HTML
+            )
+        elif data.startswith("mute:"):
+            mins = int(data.split(":", 1)[1])
+            self._muted_until = time.time() + mins * 60
+            await q.answer(f"已靜音 {mins} 分鐘", show_alert=True)
+        elif data == "ptz_menu":
+            await q.answer()
+            await self._app.bot.send_message(  # type: ignore[union-attr]
+                chat_id=cid, text="🕹️ <b>Tapo 雲台控制</b>", parse_mode=ParseMode.HTML, reply_markup=self._ptz_kb()
+            )
+        elif data.startswith("ptz:"):
+            _, sx, sy = data.split(":")
+            ok = await self.ptz.move_step(float(sx), float(sy))
+            await q.answer("已微調鏡頭" if ok else "ONVIF 控制失敗，請確認 Tapo 帳密與 2020 埠")
+        elif data == "cfg:main":
+            await q.answer()
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_rec":
+            self.cfg.auto_record_clip = not self.cfg.auto_record_clip
+            self.store.save()
+            await q.answer("已更新自動錄影")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_ai":
+            self.cfg.gemini_filter_pets_only = not self.cfg.gemini_filter_pets_only
+            self.store.save()
+            await q.answer("已更新 AI 誤判過濾")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_sens":
+            await q.answer()
+            opts = [("高靈敏 1.5%", "0.015"), ("標準 3.5%", "0.035"), ("適中 6%", "0.06"), ("防誤報 10%", "0.10")]
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_sens:{v}") for lbl, v in opts[:2]],
+                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_sens:{v}") for lbl, v in opts[2:]],
+                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                ]
+            )
+            await q.edit_message_text("🎚️ <b>選擇動態偵測靈敏度</b>（數值越低越靈敏）", parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("cfg:set_sens:"):
+            self.cfg.motion_threshold = float(data.split(":", 2)[2])
+            self.store.save()
+            await q.answer("已更新靈敏度")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_cd":
+            await q.answer()
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"{s}秒", callback_data=f"cfg:set_cd:{s}") for s in (20, 60, 180, 300)],
+                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                ]
+            )
+            await q.edit_message_text("⏱️ <b>選擇通知冷卻秒數</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("cfg:set_cd:"):
+            self.cfg.cooldown_seconds = int(data.split(":", 2)[2])
+            self.store.save()
+            await q.answer("已更新冷卻秒數")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_len":
+            await q.answer()
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"{s}秒", callback_data=f"cfg:set_len:{s}") for s in (8, 12, 18, 25)],
+                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                ]
+            )
+            await q.edit_message_text("🎞️ <b>選擇自動錄影短片長度</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("cfg:set_len:"):
+            self.cfg.clip_duration_seconds = int(data.split(":", 2)[2])
+            self.store.save()
+            await q.answer("已更新短片長度")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_zones":
+            await q.answer()
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        f"{'✅ ' if not self.cfg.watch_zones else '⬜ '}全畫面偵測",
+                        callback_data="cfg:tz:_all_",
+                    )
+                ]
+            ]
+            for k, zr in self.cfg.zones.items():
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if k in self.cfg.watch_zones else '⬜ '}{zr.name}",
+                            callback_data=f"cfg:tz:{k}",
+                        )
+                    ]
+                )
+            rows.append([InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")])
+            await q.edit_message_text(
+                "📍 <b>選擇要監控的區域</b>\n（可用 <code>/setzone key:中文 x1,y1,x2,y2</code> 新增自訂區域）",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+        elif data.startswith("cfg:tz:"):
+            self.store.toggle_watch_zone(data.split(":", 2)[2])
+            await q.answer("已更新區域設定")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "upd:check":
+            await q.answer("檢查 GitHub 更新中...")
+            await self._send_update_check(cid, edit_msg=q.message)
+        elif data.startswith("upd:apply:"):
+            sha = data.split(":", 2)[2]
+            await q.answer("開始線上更新...")
+            asyncio.create_task(self._apply_update(cid, sha))
+
+    async def _post_init(self, app: Application) -> None:
+        await app.bot.set_my_commands(
+            [
+                BotCommand("snap", "立即查看即時畫面"),
+                BotCommand("clip", "觀看或錄製短片"),
+                BotCommand("today", "查看今日寵物統計"),
+                BotCommand("settings", "開啟設定中心"),
+                BotCommand("update", "從 GitHub 一鍵更新"),
+                BotCommand("ptz", "旋轉 Tapo 雲台鏡頭"),
+                BotCommand("daily", "設定每日定時日報"),
+                BotCommand("members", "管理 iPhone 家人共用"),
+                BotCommand("setzone", "新增自訂監控區域"),
+                BotCommand("setkey", "設定 Gemini API Key"),
+                BotCommand("mute", "暫停推播通知"),
+                BotCommand("unmute", "恢復推播通知"),
+                BotCommand("status", "檢查系統狀態"),
+            ]
+        )
+        self._monitor_task = asyncio.create_task(self._motion_monitor_loop())
+        self._daily_task = asyncio.create_task(self._daily_report_loop())
+
+        just_updated = self.updater.consume_just_updated_notice()
+        if just_updated:
+            for cid in list(self.cfg.allowed_chat_ids):
+                try:
+                    await app.bot.send_message(
+                        chat_id=cid,
+                        text=f"🎉 <b>QNAP TS-131P 寵物監控已更新並重啟完成！</b>（版本 <code>{html.escape(just_updated)}</code>）",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+
+    async def _post_shutdown(self, app: Application) -> None:
+        if self._monitor_task:
+            self._monitor_task.cancel()
+        if self._daily_task:
+            self._daily_task.cancel()
+        self.storage.close()
+
+    def run(self) -> None:
+        app = (
+            Application.builder()
+            .token(self.settings.telegram_bot_token)
+            .post_init(self._post_init)
+            .post_shutdown(self._post_shutdown)
+            .build()
+        )
+        self._app = app
+        for name, handler in [
+            ("start", self.cmd_start),
+            ("help", self.cmd_start),
+            ("settings", self.cmd_settings),
+            ("snap", self.cmd_snap),
+            ("clip", self.cmd_clip),
+            ("today", self.cmd_today),
+            ("ptz", self.cmd_ptz),
+            ("mute", self.cmd_mute),
+            ("unmute", self.cmd_unmute),
+            ("daily", self.cmd_daily),
+            ("members", self.cmd_members),
+            ("addmember", self.cmd_addmember),
+            ("removemember", self.cmd_removemember),
+            ("setzone", self.cmd_setzone),
+            ("setkey", self.cmd_setkey),
+            ("update", self.cmd_update),
+            ("status", self.cmd_status),
+        ]:
+            app.add_handler(CommandHandler(name, handler))
+        app.add_handler(CallbackQueryHandler(self.handle_callback))
+        app.run_polling(allowed_updates=Update.ALL_TYPES)

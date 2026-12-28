@@ -1,0 +1,262 @@
+"""nas-lite 環境變數與 Telegram 動態持久化設定（支援重啟不遺失）。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from datetime import timedelta, timezone, tzinfo
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_tz(tz_name: str) -> tzinfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        if tz_name in {"Asia/Taipei", "Asia/Hong_Kong", "Asia/Shanghai", "Asia/Singapore"}:
+            return timezone(timedelta(hours=8))
+        return timezone.utc
+
+
+def _parse_bool(raw: str, default: bool = True) -> bool:
+    val = raw.strip().lower()
+    if not val:
+        return default
+    return val in {"1", "true", "yes", "on"}
+
+
+def _parse_csv_ints(raw: str) -> set[int]:
+    return {int(x.strip()) for x in raw.split(",") if x.strip()}
+
+
+@dataclass
+class ZoneRect:
+    """正規化矩形監控區域（0.0 ~ 1.0，格式 x1,y1,x2,y2）。"""
+
+    key: str
+    name: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "name": self.name,
+            "x1": self.x1,
+            "y1": self.y1,
+            "x2": self.x2,
+            "y2": self.y2,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ZoneRect":
+        return cls(
+            key=str(data["key"]).strip().lower(),
+            name=str(data["name"]).strip(),
+            x1=max(0.0, min(1.0, float(data["x1"]))),
+            y1=max(0.0, min(1.0, float(data["y1"]))),
+            x2=max(0.0, min(1.0, float(data["x2"]))),
+            y2=max(0.0, min(1.0, float(data["y2"]))),
+        )
+
+
+@dataclass(frozen=True)
+class BaseSettings:
+    tapo_ip: str
+    tapo_user: str
+    tapo_password: str
+    tapo_rtsp_port: int = 554
+    tapo_onvif_port: int = 2020
+    telegram_bot_token: str = ""
+    telegram_chat_id: int = 0
+    allowed_chat_ids: set[int] = field(default_factory=set)
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    clips_dir: str = "/share/PetMonitor/clips"
+    data_dir: str = "/share/PetMonitor/data"
+    retention_days: int = 14
+    github_repo: str = "s1r2x3-lab/tapo-pet-monitor"
+    github_branch: str = "main"
+    github_token: str = ""
+    tz: str = "Asia/Taipei"
+    log_level: str = "INFO"
+
+    def rtsp_url(self, stream: str = "stream1") -> str:
+        user = quote(self.tapo_user, safe="")
+        pwd = quote(self.tapo_password, safe="")
+        return f"rtsp://{user}:{pwd}@{self.tapo_ip}:{self.tapo_rtsp_port}/{stream}"
+
+    @classmethod
+    def from_env(cls) -> "BaseSettings":
+        token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        if not token:
+            raise ValueError("缺少 TELEGRAM_BOT_TOKEN，請檢查 .env 設定。")
+        chat_raw = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        if not chat_raw:
+            raise ValueError("缺少 TELEGRAM_CHAT_ID，請檢查 .env 設定。")
+        primary_id = int(chat_raw)
+        allowed = _parse_csv_ints(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", ""))
+        allowed.add(primary_id)
+
+        tapo_ip = os.getenv("TAPO_IP", os.getenv("FRIGATE_TAPO_IP", "")).strip()
+        tapo_user = os.getenv("TAPO_USER", os.getenv("FRIGATE_TAPO_USER", "")).strip()
+        tapo_pass = os.getenv("TAPO_PASSWORD", os.getenv("FRIGATE_TAPO_PASSWORD", "")).strip()
+        if not tapo_ip or not tapo_user or not tapo_pass:
+            raise ValueError("缺少 TAPO_IP / TAPO_USER / TAPO_PASSWORD，請檢查 .env 設定。")
+
+        return cls(
+            tapo_ip=tapo_ip,
+            tapo_user=tapo_user,
+            tapo_password=tapo_pass,
+            tapo_rtsp_port=int(os.getenv("TAPO_RTSP_PORT", "554")),
+            tapo_onvif_port=int(os.getenv("TAPO_ONVIF_PORT", "2020")),
+            telegram_bot_token=token,
+            telegram_chat_id=primary_id,
+            allowed_chat_ids=allowed,
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+            clips_dir=os.getenv("CLIPS_DIR", "./clips").strip(),
+            data_dir=os.getenv("DATA_DIR", "./data").strip(),
+            retention_days=int(os.getenv("RETENTION_DAYS", "14")),
+            github_repo=os.getenv("GITHUB_REPO", "s1r2x3-lab/tapo-pet-monitor").strip(),
+            github_branch=os.getenv("GITHUB_BRANCH", "main").strip() or "main",
+            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+            tz=os.getenv("TZ", "Asia/Taipei").strip(),
+            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
+        )
+
+
+@dataclass
+class LiteRuntimeConfig:
+    """所有可在 Telegram 內點按鈕修改並持久化的設定。"""
+
+    allowed_chat_ids: set[int] = field(default_factory=set)
+    motion_threshold: float = 0.035  # 3.5% 像素變化觸發（越低越靈敏）
+    cooldown_seconds: int = 60
+    auto_record_clip: bool = True
+    clip_duration_seconds: int = 12
+    gemini_api_key: str = ""
+    gemini_filter_pets_only: bool = True
+    daily_report_time: str = "21:00"
+    zones: dict[str, ZoneRect] = field(default_factory=dict)
+    watch_zones: set[str] = field(default_factory=set)  # 空集合代表全畫面偵測
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed_chat_ids": sorted(self.allowed_chat_ids),
+            "motion_threshold": self.motion_threshold,
+            "cooldown_seconds": self.cooldown_seconds,
+            "auto_record_clip": self.auto_record_clip,
+            "clip_duration_seconds": self.clip_duration_seconds,
+            "gemini_api_key": self.gemini_api_key,
+            "gemini_filter_pets_only": self.gemini_filter_pets_only,
+            "daily_report_time": self.daily_report_time,
+            "zones": {k: v.to_dict() for k, v in self.zones.items()},
+            "watch_zones": sorted(self.watch_zones),
+        }
+
+
+class LiteConfigStore:
+    def __init__(self, base: BaseSettings, store_path: Path | None = None) -> None:
+        self.base = base
+        self.store_path = store_path or (Path(base.data_dir) / "lite_settings.json")
+        self.config = LiteRuntimeConfig(
+            allowed_chat_ids=set(base.allowed_chat_ids),
+            motion_threshold=float(os.getenv("MOTION_THRESHOLD", "0.035")),
+            cooldown_seconds=int(os.getenv("NOTIFY_COOLDOWN_SECONDS", "60")),
+            auto_record_clip=_parse_bool(os.getenv("AUTO_RECORD_CLIP", "true"), True),
+            clip_duration_seconds=int(os.getenv("CLIP_DURATION_SECONDS", "12")),
+            gemini_api_key=base.gemini_api_key,
+            gemini_filter_pets_only=_parse_bool(
+                os.getenv("GEMINI_FILTER_PETS_ONLY", "true"), True
+            ),
+            daily_report_time=os.getenv("DAILY_REPORT_TIME", "21:00").strip(),
+            zones={
+                "left_area": ZoneRect("left_area", "畫面左側", 0.0, 0.0, 0.5, 1.0),
+                "right_area": ZoneRect("right_area", "畫面右側", 0.5, 0.0, 1.0, 1.0),
+            },
+            watch_zones=set(),
+        )
+        self._load()
+
+    def _load(self) -> None:
+        if not self.store_path.exists():
+            return
+        try:
+            raw = json.loads(self.store_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("讀取 lite_settings.json 失敗：%s", exc)
+            return
+
+        if "allowed_chat_ids" in raw:
+            ids = {int(x) for x in raw["allowed_chat_ids"]}
+            ids.add(self.base.telegram_chat_id)
+            self.config.allowed_chat_ids = ids
+        if "motion_threshold" in raw:
+            self.config.motion_threshold = max(0.005, min(0.30, float(raw["motion_threshold"])))
+        if "cooldown_seconds" in raw:
+            self.config.cooldown_seconds = max(10, min(3600, int(raw["cooldown_seconds"])))
+        if "auto_record_clip" in raw:
+            self.config.auto_record_clip = bool(raw["auto_record_clip"])
+        if "clip_duration_seconds" in raw:
+            self.config.clip_duration_seconds = max(5, min(30, int(raw["clip_duration_seconds"])))
+        if "gemini_api_key" in raw:
+            self.config.gemini_api_key = str(raw["gemini_api_key"]).strip()
+        if "gemini_filter_pets_only" in raw:
+            self.config.gemini_filter_pets_only = bool(raw["gemini_filter_pets_only"])
+        if "daily_report_time" in raw:
+            self.config.daily_report_time = str(raw["daily_report_time"]).strip()
+        if "zones" in raw and isinstance(raw["zones"], dict):
+            loaded_zones = {}
+            for k, v in raw["zones"].items():
+                if isinstance(v, dict):
+                    zr = ZoneRect.from_dict(v)
+                    loaded_zones[zr.key] = zr
+            if loaded_zones:
+                self.config.zones = loaded_zones
+        if "watch_zones" in raw and isinstance(raw["watch_zones"], list):
+            self.config.watch_zones = {str(x).strip().lower() for x in raw["watch_zones"] if str(x).strip()}
+
+    def save(self) -> None:
+        self.store_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.store_path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(self.config.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, self.store_path)
+
+    def add_member(self, chat_id: int) -> bool:
+        if chat_id in self.config.allowed_chat_ids:
+            return False
+        self.config.allowed_chat_ids.add(chat_id)
+        self.save()
+        return True
+
+    def remove_member(self, chat_id: int) -> bool:
+        if chat_id == self.base.telegram_chat_id or chat_id not in self.config.allowed_chat_ids:
+            return False
+        self.config.allowed_chat_ids.remove(chat_id)
+        self.save()
+        return True
+
+    def upsert_zone(self, zone: ZoneRect) -> None:
+        self.config.zones[zone.key] = zone
+        self.save()
+
+    def toggle_watch_zone(self, key: str) -> None:
+        if key == "_all_":
+            self.config.watch_zones.clear()
+        elif key in self.config.watch_zones:
+            self.config.watch_zones.remove(key)
+        else:
+            self.config.watch_zones.add(key)
+        self.save()
