@@ -145,6 +145,7 @@ class LiteRuntimeConfig:
     clip_duration_seconds: int = 12
     gemini_api_key: str = ""
     gemini_filter_pets_only: bool = True
+    burst_analysis_enabled: bool = True
     daily_report_time: str = "21:00"
     pet_profiles: dict[str, str] = field(default_factory=dict)
     zones: dict[str, ZoneRect] = field(default_factory=dict)
@@ -159,6 +160,7 @@ class LiteRuntimeConfig:
             "clip_duration_seconds": self.clip_duration_seconds,
             "gemini_api_key": self.gemini_api_key,
             "gemini_filter_pets_only": self.gemini_filter_pets_only,
+            "burst_analysis_enabled": self.burst_analysis_enabled,
             "daily_report_time": self.daily_report_time,
             "pet_profiles": dict(self.pet_profiles),
             "zones": {k: v.to_dict() for k, v in self.zones.items()},
@@ -218,6 +220,8 @@ class LiteConfigStore:
             self.config.gemini_api_key = str(raw["gemini_api_key"]).strip()
         if "gemini_filter_pets_only" in raw:
             self.config.gemini_filter_pets_only = bool(raw["gemini_filter_pets_only"])
+        if "burst_analysis_enabled" in raw:
+            self.config.burst_analysis_enabled = bool(raw["burst_analysis_enabled"])
         if "daily_report_time" in raw:
             self.config.daily_report_time = str(raw["daily_report_time"]).strip()
         if "pet_profiles" in raw and isinstance(raw["pet_profiles"], dict):

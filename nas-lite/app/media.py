@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -22,11 +23,17 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 MAX_TELEGRAM_VIDEO_BYTES = 49 * 1024 * 1024
 
 PET_VISION_PROMPT = (
-    "你是居家寵物監控分析助手。請仔細觀察這張監視器截圖，判斷畫面中是否出現指定的目標寵物，"
-    "並辨識每一隻出現的目標寵物目前正在做什麼行為（例如：吃飯、喝水、上廁所、睡覺、趴著休息、玩耍、走動、看鏡頭）。\n"
-    "若畫面只有人、家具、抱枕、陰影、光線變化，或沒有出現目標寵物，請務必將 has_pet 設為 false 且 matched_pets 設為 []。\n"
+    "你是專業的居家狗狗行為與健康狀態分析助手。你可能會收到 1 張或連續 3 張（間隔約 1.5 秒，依時間順序排列）的監視器截圖。\n"
+    "請對比連續畫面中的位置、姿勢、耳朵、尾巴與周圍物品（飯碗、水盆、尿墊、門口、家具），精準判斷：\n"
+    "1. 畫面中是否出現指定的目標寵物（若只有人、家具、抱枕、陰影或光線變化，務必將 has_pet 設為 false 且 matched_pets 設為 []）。\n"
+    "2. 姿勢（posture）：從「趴睡、坐著、站立、走動、奔跑打鬧、低頭進食/喝水、蹲姿如廁」中選最貼近的一項。\n"
+    "3. 情緒狀態（emotion）：從「放鬆、開心、警戒、焦慮、異常」中選一項。\n"
+    "4. 具體行為（activity）：2~8字，例如「正在吃飯、喝水中、上廁所、趴著睡覺、客廳走動、路過畫面、焦慮踱步、咬家具」。\n"
+    "5. 異常警示（is_anomaly）：僅在出現咬家具拆家、激烈打架、疑似嘔吐/不適、危險攀爬或明顯焦慮踱步抓門時設為 true，並填寫簡短 anomaly_reason。\n"
     "請嚴格只回傳 JSON 格式，不要加上 markdown 程式碼區塊：\n"
-    '{"has_pet": true或false, "matched_pets": ["出現的寵物名稱"], "pet_type": "寵物名稱(多隻用、分隔)", "activity": "2~8字行為", "summary": "一句30字內親切繁中描述"}'
+    '{"has_pet": true或false, "matched_pets": ["出現的寵物名稱"], "pet_type": "寵物名稱(多隻用、分隔)", '
+    '"posture": "姿勢", "emotion": "情緒", "activity": "2~8字行為", '
+    '"is_anomaly": false, "anomaly_reason": "", "summary": "一句35字內親切繁中描述"}'
 )
 
 
@@ -37,6 +44,10 @@ class VisionAnalysis:
     activity: str
     summary: str
     matched_pets: list[str] = ()  # type: ignore[assignment]
+    posture: str = ""
+    emotion: str = ""
+    is_anomaly: bool = False
+    anomaly_reason: str = ""
 
 
 class TapoMediaClient:
@@ -86,6 +97,56 @@ class TapoMediaClient:
             err = stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"FFmpeg 擷取截圖失敗：{err or '無畫面資料'}")
         return stdout
+
+    async def capture_burst_frames(
+        self,
+        count: int = 3,
+        interval_seconds: float = 1.5,
+        stream: str = "stream1",
+    ) -> list[bytes]:
+        """以單一 RTSP 連線連續擷取多張畫面（預設 3 張、間隔 1.5 秒），供 VLM 精準判讀連續動作。"""
+        url = self.settings.rtsp_url(stream)
+        fps_expr = f"1/{interval_seconds:g}"
+        with tempfile.TemporaryDirectory(prefix="tapo_burst_") as tmp_dir:
+            out_pattern = str(Path(tmp_dir) / "frame_%02d.jpg")
+            cmd = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-user_agent",
+                "LibVLC/3.0.20",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                url,
+                "-vf",
+                f"fps={fps_expr},scale='min(1024,iw)':-2",
+                "-frames:v",
+                str(max(1, count)),
+                "-q:v",
+                "4",
+                out_pattern,
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=count * interval_seconds + 20.0
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError("連續擷取 Tapo 多張畫面逾時")
+
+            frames = [p.read_bytes() for p in sorted(Path(tmp_dir).glob("frame_*.jpg"))]
+            if not frames:
+                err = stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"FFmpeg 連拍失敗：{err or '無畫面資料'}")
+            return frames
 
     async def record_clip(self, duration_seconds: int = 12, stream: str = "stream1") -> Path:
         now = datetime.now(self.tz)
@@ -265,7 +326,7 @@ class LiteGeminiAnalyzer:
 
     async def analyze(
         self,
-        image_bytes: bytes,
+        images: bytes | list[bytes],
         zone_hint: str = "",
         pet_profiles: dict[str, str] | None = None,
     ) -> VisionAnalysis | None:
@@ -273,7 +334,16 @@ class LiteGeminiAnalyzer:
             return None
         import httpx
 
+        frame_list = [images] if isinstance(images, (bytes, bytearray)) else list(images)
+        if not frame_list:
+            return None
+
         prompt = PET_VISION_PROMPT
+        if len(frame_list) > 1:
+            prompt += (
+                f"\n\n【多幀時間序列】以下附上連續 {len(frame_list)} 張畫面（由早到晚間隔約 1.5 秒），"
+                "請對比前後張變化來區分「只是短暫路過」與「持續進行中的行為（進食/喝水/如廁/睡覺/焦慮踱步/拆家）」。"
+            )
         if pet_profiles:
             target_lines = "\n".join(
                 f"- {name}：{desc}" for name, desc in pet_profiles.items()
@@ -287,20 +357,19 @@ class LiteGeminiAnalyzer:
         if zone_hint:
             prompt += f"\n補充線索：偵測到變動的區域為「{zone_hint}」。"
 
-        payload = {
-            "contents": [
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        for img_bytes in frame_list:
+            parts.append(
                 {
-                    "parts": [
-                        {"text": prompt},
-                        {
-                            "inline_data": {
-                                "mime_type": "image/jpeg",
-                                "data": base64.b64encode(image_bytes).decode("ascii"),
-                            }
-                        },
-                    ]
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": base64.b64encode(img_bytes).decode("ascii"),
+                    }
                 }
-            ],
+            )
+
+        payload = {
+            "contents": [{"parts": parts}],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
@@ -309,7 +378,7 @@ class LiteGeminiAnalyzer:
 
         url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=22.0) as client:
                 resp = await client.post(url, params={"key": self.api_key}, json=payload)
                 resp.raise_for_status()
                 text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -347,4 +416,8 @@ class LiteGeminiAnalyzer:
             activity=str(data.get("activity", "")).strip(),
             summary=str(data.get("summary", "")).strip(),
             matched_pets=matched_pets,
+            posture=str(data.get("posture", "")).strip(),
+            emotion=str(data.get("emotion", "")).strip(),
+            is_anomaly=bool(data.get("is_anomaly", False)),
+            anomaly_reason=str(data.get("anomaly_reason", "")).strip(),
         )

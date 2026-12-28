@@ -172,7 +172,7 @@ class LitePetMonitorBot:
             except asyncio.CancelledError:
                 if proc and proc.returncode is None:
                     proc.kill()
-                break
+                raise
             except Exception as exc:
                 logger.warning("Tapo 串流監控發生異常：%s", exc)
             finally:
@@ -181,14 +181,17 @@ class LitePetMonitorBot:
                     if proc.returncode is None:
                         proc.kill()
                     err_text = ""
-                    if proc.stderr is not None:
+                    if proc.stderr is not None and not asyncio.current_task().cancelled():  # type: ignore[union-attr]
                         try:
-                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=1.5)
                             err_text = err_bytes.decode("utf-8", errors="replace").strip()
                         except Exception:
                             pass
-                    await proc.wait()
-                    if not got_any_frame:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        pass
+                    if not got_any_frame and not asyncio.current_task().cancelled():  # type: ignore[union-attr]
                         retry_delay = min(60.0, retry_delay * 2.0)
                         logger.warning(
                             "Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
@@ -202,7 +205,12 @@ class LitePetMonitorBot:
         if self._app is None:
             return
         try:
-            image_bytes = await self.media.capture_snapshot("stream1")
+            if self.analyzer.enabled and self.cfg.burst_analysis_enabled:
+                frames = await self.media.capture_burst_frames(count=3, interval_seconds=1.5)
+                image_bytes = frames[len(frames) // 2]
+            else:
+                image_bytes = await self.media.capture_snapshot("stream1")
+                frames = [image_bytes]
         except Exception as exc:
             logger.warning("動態觸發後抓取截圖失敗：%s", exc)
             return
@@ -215,9 +223,13 @@ class LitePetMonitorBot:
         pet_type = "寵物動態"
         activity = ""
         summary = ""
+        posture = ""
+        emotion = ""
+        is_anomaly = False
+        anomaly_reason = ""
         if self.analyzer.enabled:
             vision = await self.analyzer.analyze(
-                image_bytes,
+                frames,
                 zone_hint=zone_hint,
                 pet_profiles=self.cfg.pet_profiles,
             )
@@ -228,6 +240,10 @@ class LitePetMonitorBot:
                 pet_type = vision.pet_type or "寵物"
                 activity = vision.activity
                 summary = vision.summary
+                posture = vision.posture
+                emotion = vision.emotion
+                is_anomaly = vision.is_anomaly
+                anomaly_reason = vision.anomaly_reason
 
         now_ts = time.time()
         event_id = self.storage.add_event(
@@ -236,23 +252,45 @@ class LitePetMonitorBot:
             zones=zone_names,
             activity=activity,
             summary=summary,
+            posture=posture,
+            emotion=emotion,
+            is_anomaly=is_anomaly,
+            anomaly_reason=anomaly_reason,
         )
 
-        if self.is_muted():
+        # 異常警示不受靜音限制，確保拆家／打架／身體不適能即時通知主人
+        if self.is_muted() and not is_anomaly:
             return
 
         time_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M:%S")
-        title = (
-            f"🐾 <b>偵測到{html.escape(pet_type)}於【{html.escape(zone_hint)}】活動</b>"
-            if zone_hint
-            else f"🐾 <b>偵測到{html.escape(pet_type)}活動！</b>"
-        )
-        lines = [title, f"🕒 時間：{time_str}　📈 動態幅度：{ratio * 100:.1f}%"]
+        if is_anomaly:
+            title = f"🚨 <b>【異常警示】{html.escape(pet_type)}出現異常狀態！</b>"
+        elif zone_hint:
+            title = f"🐾 <b>偵測到【{html.escape(pet_type)}】於【{html.escape(zone_hint)}】活動</b>"
+        else:
+            title = f"🐾 <b>偵測到【{html.escape(pet_type)}】活動！</b>"
+
+        mode_tag = f"🎞️ {len(frames)}連拍分析" if len(frames) > 1 else "📸 單張分析"
+        lines = [title, f"🕒 時間：{time_str}　{mode_tag}"]
+        if posture or emotion:
+            meta_parts = []
+            if posture:
+                meta_parts.append(f"姿勢：<b>{html.escape(posture)}</b>")
+            if emotion:
+                meta_parts.append(f"情緒：<b>{html.escape(emotion)}</b>")
+            lines.append("🐶 狀態：" + "　".join(meta_parts))
         if activity or summary:
             ai_text = " — ".join(
-                p for p in [f"<b>{html.escape(activity)}</b>" if activity else "", html.escape(summary)] if p
+                p
+                for p in [
+                    f"<b>{html.escape(activity)}</b>" if activity else "",
+                    html.escape(summary),
+                ]
+                if p
             )
             lines.append(f"🤖 AI 行為：{ai_text}")
+        if is_anomaly and anomaly_reason:
+            lines.append(f"⚠️ 異常原因：<b>{html.escape(anomaly_reason)}</b>")
         caption = "\n".join(lines)
 
         kb = InlineKeyboardMarkup(
@@ -282,7 +320,7 @@ class LitePetMonitorBot:
             except Exception:
                 logger.exception("傳送截圖至 chat_id=%s 失敗", cid)
 
-        if self.cfg.auto_record_clip:
+        if self.cfg.auto_record_clip or is_anomaly:
             asyncio.create_task(self._record_and_send_clip(event_id, pet_type, zone_hint))
 
     async def _record_and_send_clip(
@@ -365,34 +403,51 @@ class LitePetMonitorBot:
             return f"📊 <b>今日寵物活動統計（{date_str}）</b>\n\n目前還沒有紀錄。"
 
         pet_counts: Counter[str] = Counter()
-        zone_counts: Counter[str] = Counter()
+        emotion_counts: Counter[str] = Counter()
+        anomalies: list[LiteEventRecord] = []
         for ev in events:
             # 若同時出現多隻（例如「白狗、黃狗」），分別計入各自統計次數
             parts = [p.strip() for p in ev.pet_type.split("、") if p.strip()]
             for p in parts or [ev.pet_type]:
                 pet_counts[p] += 1
-            for z in ev.zones or ["一般畫面"]:
-                zone_counts[z] += 1
+            if ev.emotion:
+                emotion_counts[ev.emotion] += 1
+            if ev.is_anomaly:
+                anomalies.append(ev)
 
         lines = [
-            f"📊 <b>今日寵物活動統計（{date_str}）</b>",
-            f"總計活動：<b>{len(events)}</b> 次",
+            f"📊 <b>今日狗狗活動與狀態統計（{date_str}）</b>",
+            f"總計活動：<b>{len(events)}</b> 次"
+            + (f"　🚨 異常警示：<b>{len(anomalies)}</b> 次" if anomalies else "　✅ 無異常"),
             "",
-            "<b>🐾 類型統計：</b>",
+            "<b>🐶 狗狗出現統計：</b>",
         ]
         for k, v in pet_counts.most_common():
             lines.append(f"• {html.escape(k)}：{v} 次")
+
+        if emotion_counts:
+            lines.append("")
+            lines.append("<b>🧠 今日情緒狀態分布：</b>")
+            for k, v in emotion_counts.most_common():
+                lines.append(f"• {html.escape(k)}：{v} 次")
+
+        if anomalies:
+            lines.append("")
+            lines.append("<b>🚨 異常紀錄：</b>")
+            for ev in anomalies[:3]:
+                t_str = datetime.fromtimestamp(ev.timestamp, tz=self.tz).strftime("%H:%M")
+                lines.append(
+                    f"• {t_str} {html.escape(ev.pet_type)}：{html.escape(ev.anomaly_reason or ev.activity)}"
+                )
+
         lines.append("")
-        lines.append("<b>📍 區域統計：</b>")
-        for k, v in zone_counts.most_common():
-            lines.append(f"• {html.escape(k)}：{v} 次")
-        lines.append("")
-        lines.append("<b>🕒 最近 5 筆活動：</b>")
+        lines.append("<b>🕒 最近 5 筆詳細紀錄：</b>")
         for ev in events[:5]:
             t_str = datetime.fromtimestamp(ev.timestamp, tz=self.tz).strftime("%H:%M")
-            z_str = "、".join(ev.zones) if ev.zones else "全畫面"
-            act = f" — {html.escape(ev.activity)}" if ev.activity else ""
-            lines.append(f"• {t_str} {html.escape(ev.pet_type)} @ {html.escape(z_str)}{act}")
+            tags = [x for x in (ev.posture, ev.emotion, ev.activity) if x]
+            detail = f"（{' / '.join(html.escape(x) for x in tags)}）" if tags else ""
+            prefix = "🚨 " if ev.is_anomaly else "• "
+            lines.append(f"{prefix}{t_str} <b>{html.escape(ev.pet_type)}</b>{detail}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -418,6 +473,7 @@ class LitePetMonitorBot:
             "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
             "（所有調整皆立即生效並永久保存於 NAS）\n\n"
             f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
+            f"• AI 分析模式：{'🎞️ 3連拍動作判斷' if c.burst_analysis_enabled else '📸 單張快速判斷'}\n"
             f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>（越低越靈敏）\n"
             f"• 防洗版冷卻時間：<b>{c.cooldown_seconds} 秒</b>\n"
             f"• 自動錄製短片：{'🟢 開啟' if c.auto_record_clip else '⚪ 關閉'}（<b>{c.clip_duration_seconds} 秒</b>）\n"
@@ -440,12 +496,18 @@ class LitePetMonitorBot:
                     ),
                 ],
                 [
+                    InlineKeyboardButton(
+                        f"🎞️ 3連拍動作：{'開' if c.burst_analysis_enabled else '關'}",
+                        callback_data="cfg:toggle_burst",
+                    ),
+                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
+                ],
+                [
                     InlineKeyboardButton("🎚️ 靈敏度", callback_data="cfg:menu_sens"),
                     InlineKeyboardButton("⏱️ 冷卻秒數", callback_data="cfg:menu_cd"),
                     InlineKeyboardButton("🎞️ 短片秒數", callback_data="cfg:menu_len"),
                 ],
                 [
-                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
                     InlineKeyboardButton("🔄 GitHub 線上更新", callback_data="upd:check"),
                 ],
             ]
@@ -958,6 +1020,14 @@ class LitePetMonitorBot:
             self.cfg.gemini_filter_pets_only = not self.cfg.gemini_filter_pets_only
             self.store.save()
             await q.answer("已更新 AI 誤判過濾")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_burst":
+            self.cfg.burst_analysis_enabled = not self.cfg.burst_analysis_enabled
+            self.store.save()
+            await q.answer(
+                "已切換為 3 連拍動作判斷" if self.cfg.burst_analysis_enabled else "已切換為單張快速判斷"
+            )
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_sens":

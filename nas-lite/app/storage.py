@@ -20,6 +20,10 @@ class LiteEventRecord:
     activity: str
     summary: str
     clip_path: str
+    posture: str = ""
+    emotion: str = ""
+    is_anomaly: bool = False
+    anomaly_reason: str = ""
 
 
 class LiteEventStorage:
@@ -39,10 +43,28 @@ class LiteEventStorage:
                     zones_json TEXT NOT NULL,
                     activity TEXT NOT NULL DEFAULT '',
                     summary TEXT NOT NULL DEFAULT '',
-                    clip_path TEXT NOT NULL DEFAULT ''
+                    clip_path TEXT NOT NULL DEFAULT '',
+                    posture TEXT NOT NULL DEFAULT '',
+                    emotion TEXT NOT NULL DEFAULT '',
+                    is_anomaly INTEGER NOT NULL DEFAULT 0,
+                    anomaly_reason TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(lite_events)").fetchall()
+            }
+            for col_name, col_def in [
+                ("posture", "TEXT NOT NULL DEFAULT ''"),
+                ("emotion", "TEXT NOT NULL DEFAULT ''"),
+                ("is_anomaly", "INTEGER NOT NULL DEFAULT 0"),
+                ("anomaly_reason", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if col_name not in cols:
+                    self._conn.execute(
+                        f"ALTER TABLE lite_events ADD COLUMN {col_name} {col_def}"
+                    )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lite_events_ts ON lite_events (timestamp DESC)"
             )
@@ -56,14 +78,32 @@ class LiteEventStorage:
         activity: str = "",
         summary: str = "",
         clip_path: str = "",
+        posture: str = "",
+        emotion: str = "",
+        is_anomaly: bool = False,
+        anomaly_reason: str = "",
     ) -> int:
         with self._conn:
             cur = self._conn.execute(
                 """
-                INSERT INTO lite_events (timestamp, pet_type, zones_json, activity, summary, clip_path)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO lite_events (
+                    timestamp, pet_type, zones_json, activity, summary, clip_path,
+                    posture, emotion, is_anomaly, anomaly_reason
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (timestamp, pet_type, json.dumps(zones, ensure_ascii=False), activity, summary, clip_path),
+                (
+                    timestamp,
+                    pet_type,
+                    json.dumps(zones, ensure_ascii=False),
+                    activity,
+                    summary,
+                    clip_path,
+                    posture,
+                    emotion,
+                    1 if is_anomaly else 0,
+                    anomaly_reason,
+                ),
             )
             return int(cur.lastrowid or 0)
 
@@ -79,7 +119,8 @@ class LiteEventStorage:
         start_ts = current.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         rows = self._conn.execute(
             """
-            SELECT id, timestamp, pet_type, zones_json, activity, summary, clip_path
+            SELECT id, timestamp, pet_type, zones_json, activity, summary, clip_path,
+                   posture, emotion, is_anomaly, anomaly_reason
             FROM lite_events
             WHERE timestamp >= ?
             ORDER BY timestamp DESC
@@ -95,6 +136,10 @@ class LiteEventStorage:
                 activity=row["activity"],
                 summary=row["summary"],
                 clip_path=row["clip_path"],
+                posture=row["posture"] or "",
+                emotion=row["emotion"] or "",
+                is_anomaly=bool(row["is_anomaly"]),
+                anomaly_reason=row["anomaly_reason"] or "",
             )
             for row in rows
         ]
@@ -102,7 +147,8 @@ class LiteEventStorage:
     def get_latest_clip(self) -> LiteEventRecord | None:
         row = self._conn.execute(
             """
-            SELECT id, timestamp, pet_type, zones_json, activity, summary, clip_path
+            SELECT id, timestamp, pet_type, zones_json, activity, summary, clip_path,
+                   posture, emotion, is_anomaly, anomaly_reason
             FROM lite_events
             WHERE clip_path != ''
             ORDER BY timestamp DESC
@@ -119,6 +165,10 @@ class LiteEventStorage:
             activity=row["activity"],
             summary=row["summary"],
             clip_path=row["clip_path"],
+            posture=row["posture"] or "",
+            emotion=row["emotion"] or "",
+            is_anomaly=bool(row["is_anomaly"]),
+            anomaly_reason=row["anomaly_reason"] or "",
         )
 
     def close(self) -> None:

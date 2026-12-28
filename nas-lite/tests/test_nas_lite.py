@@ -106,14 +106,19 @@ class TestNasLite(unittest.TestCase):
             self.assertEqual(reloaded.config.watch_zones, {"sofa"})
 
             parsed = LiteGeminiAnalyzer.parse_response(
-                '{"has_pet": true, "matched_pets": ["白狗", "黃狗"], "pet_type": "白狗、黃狗", "activity": "一起玩耍", "summary": "白狗和黃狗正在客廳互動玩耍"}'
+                '{"has_pet": true, "matched_pets": ["白狗", "黃狗"], "pet_type": "白狗、黃狗", '
+                '"posture": "奔跑打鬧", "emotion": "焦慮", "activity": "互相追逐咬沙發", '
+                '"is_anomaly": true, "anomaly_reason": "疑似咬沙發邊角", "summary": "白狗和黃狗正在客廳追逐並啃咬沙發"}'
             )
             self.assertIsNotNone(parsed)
             assert parsed is not None
             self.assertTrue(parsed.has_pet)
             self.assertEqual(parsed.matched_pets, ["白狗", "黃狗"])
             self.assertEqual(parsed.pet_type, "白狗、黃狗")
-            self.assertEqual(parsed.activity, "一起玩耍")
+            self.assertEqual(parsed.posture, "奔跑打鬧")
+            self.assertEqual(parsed.emotion, "焦慮")
+            self.assertTrue(parsed.is_anomaly)
+            self.assertEqual(parsed.anomaly_reason, "疑似咬沙發邊角")
 
             storage = LiteEventStorage(":memory:")
             try:
@@ -121,14 +126,21 @@ class TestNasLite(unittest.TestCase):
                 eid = storage.add_event(
                     timestamp=now_ts,
                     pet_type=parsed.pet_type,
-                    zones=["貓砂盆"],
+                    zones=["沙發區"],
                     activity=parsed.activity,
                     summary=parsed.summary,
+                    posture=parsed.posture,
+                    emotion=parsed.emotion,
+                    is_anomaly=parsed.is_anomaly,
+                    anomaly_reason=parsed.anomaly_reason,
                 )
                 storage.update_clip_path(eid, "/share/PetMonitor/clips/pet.mp4")
                 events = storage.get_today_events(datetime.fromtimestamp(now_ts, tz=resolve_tz("Asia/Taipei")))
                 self.assertEqual(len(events), 1)
                 self.assertEqual(events[0].clip_path, "/share/PetMonitor/clips/pet.mp4")
+                self.assertEqual(events[0].posture, "奔跑打鬧")
+                self.assertEqual(events[0].emotion, "焦慮")
+                self.assertTrue(events[0].is_anomaly)
             finally:
                 storage.close()
 
