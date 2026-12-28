@@ -179,10 +179,14 @@ class LitePetMonitorBot:
         activity = ""
         summary = ""
         if self.analyzer.enabled:
-            vision = await self.analyzer.analyze(image_bytes, zone_hint=zone_hint)
+            vision = await self.analyzer.analyze(
+                image_bytes,
+                zone_hint=zone_hint,
+                pet_profiles=self.cfg.pet_profiles,
+            )
             if vision is not None:
                 if not vision.has_pet and self.cfg.gemini_filter_pets_only:
-                    logger.info("Gemini 判定無寵物（%s），已過濾誤報。", vision.summary)
+                    logger.info("Gemini 判定未出現目標寵物（%s），已過濾誤報。", vision.summary)
                     return
                 pet_type = vision.pet_type or "寵物"
                 activity = vision.activity
@@ -326,7 +330,10 @@ class LitePetMonitorBot:
         pet_counts: Counter[str] = Counter()
         zone_counts: Counter[str] = Counter()
         for ev in events:
-            pet_counts[ev.pet_type] += 1
+            # 若同時出現多隻（例如「白狗、黃狗」），分別計入各自統計次數
+            parts = [p.strip() for p in ev.pet_type.split("、") if p.strip()]
+            for p in parts or [ev.pet_type]:
+                pet_counts[p] += 1
             for z in ev.zones or ["一般畫面"]:
                 zone_counts[z] += 1
 
@@ -367,16 +374,21 @@ class LitePetMonitorBot:
             if self.analyzer.enabled
             else "⚪ 未啟用（輸入 /setkey 開啟）"
         )
+        pets_desc = "、".join(
+            f"{k}（{v}）" for k, v in c.pet_profiles.items()
+        ) if c.pet_profiles else "不限寵物"
         text = (
             "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
             "（所有調整皆立即生效並永久保存於 NAS）\n\n"
+            f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
             f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>（越低越靈敏）\n"
             f"• 防洗版冷卻時間：<b>{c.cooldown_seconds} 秒</b>\n"
             f"• 自動錄製短片：{'🟢 開啟' if c.auto_record_clip else '⚪ 關閉'}（<b>{c.clip_duration_seconds} 秒</b>）\n"
             f"• 監控區域：{html.escape(zones_desc)}\n"
             f"• Gemini 行為判讀：{ai_desc}\n"
             f"• 每日定時日報：{c.daily_report_time or '關閉'}\n"
-            f"• 授權 iPhone / 群組數：<b>{len(c.allowed_chat_ids)}</b>"
+            f"• 授權 iPhone / 群組數：<b>{len(c.allowed_chat_ids)}</b>\n\n"
+            "💡 更改鎖定狗狗名稱：<code>/setpets 名字1:白色狗狗,名字2:黃色狗狗</code>"
         )
         kb = InlineKeyboardMarkup(
             [
@@ -421,6 +433,7 @@ class LitePetMonitorBot:
             "• /daily 21:00 — 設定每日定時日報\n"
             "• /members / /addmember — 管理家人 iPhone 共用\n"
             "• /setzone — 自訂畫面區域座標\n"
+            "• /setpets — 自訂鎖定辨識的狗狗名稱與毛色特徵\n"
             "• /setkey — 設定 Gemini API Key\n"
             "• /status — 檢查 NAS 與 Tapo 連線狀態"
         )
@@ -636,6 +649,57 @@ class LitePetMonitorBot:
         )
 
     @_authorized_only
+    async def cmd_setpets(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        raw_arg = " ".join(context.args).strip()
+        if not raw_arg:
+            lines = ["🐶 <b>目前鎖定辨識的目標寵物：</b>"]
+            for name, desc in self.cfg.pet_profiles.items():
+                lines.append(f"• <b>{html.escape(name)}</b>：{html.escape(desc)}")
+            lines.append(
+                "\n修改範例：<code>/setpets 奶茶:白色毛色的狗,布丁:黃色毛色的狗</code>\n"
+                "重設預設：<code>/setpets reset</code>"
+            )
+            await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+            return
+
+        if raw_arg.lower() == "reset":
+            self.store.set_pet_profiles(
+                {"白狗": "白色毛色的狗狗", "黃狗": "黃色或米黃色毛色的狗狗"}
+            )
+            await update.message.reply_text("✅ 已重設鎖定目標為：<b>白狗</b>、<b>黃狗</b>。", parse_mode=ParseMode.HTML)
+            return
+
+        parsed: dict[str, str] = {}
+        for item in raw_arg.replace("，", ",").split(","):
+            item = item.strip()
+            if not item:
+                continue
+            sep = "：" if "：" in item and ":" not in item else ":"
+            if sep not in item:
+                await update.message.reply_text(
+                    "❌ 格式錯誤，請用 <code>名稱:特徵</code> 並以逗號分隔，例如：\n"
+                    "<code>/setpets 小白:白色狗狗,小黃:黃色狗狗</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            name, desc = item.split(sep, 1)
+            if name.strip() and desc.strip():
+                parsed[name.strip()] = desc.strip()
+
+        if not parsed:
+            await update.message.reply_text("❌ 未解析到有效的寵物名稱與特徵。")
+            return
+
+        self.store.set_pet_profiles(parsed)
+        summary = "、".join(f"<b>{html.escape(k)}</b>（{html.escape(v)}）" for k, v in parsed.items())
+        await update.message.reply_text(
+            f"✅ 已更新鎖定辨識目標並立即生效：{summary}",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
     async def cmd_setkey(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
@@ -726,11 +790,13 @@ class LitePetMonitorBot:
             return
         stream_str = "🟢 串流連線正常" if self._stream_connected else "🟡 連線中 / 重連中"
         ai_str = f"🟢 已啟用 ({self.settings.gemini_model})" if self.analyzer.enabled else "⚪ 未啟用"
+        pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "全部寵物"
         lines = [
             "🩺 <b>QNAP TS-131P 本機直跑系統狀態</b>",
             f"• Tapo 串流監控：{stream_str}",
             f"• Tapo 位址：<code>{html.escape(self.settings.tapo_ip)}</code>",
             f"• Gemini 行為判讀：{ai_str}",
+            f"• 鎖定辨識目標：<b>{html.escape(pets_str)}</b>",
             f"• 錄影儲存目錄：<code>{html.escape(self.settings.clips_dir)}</code>",
             f"• 錄影保留天數：{self.settings.retention_days} 天",
             f"• 每日定時日報：{self.cfg.daily_report_time or '關閉'}",
@@ -883,6 +949,7 @@ class LitePetMonitorBot:
                 BotCommand("daily", "設定每日定時日報"),
                 BotCommand("members", "管理 iPhone 家人共用"),
                 BotCommand("setzone", "新增自訂監控區域"),
+                BotCommand("setpets", "自訂鎖定辨識的狗狗名稱與特徵"),
                 BotCommand("setkey", "設定 Gemini API Key"),
                 BotCommand("mute", "暫停推播通知"),
                 BotCommand("unmute", "恢復推播通知"),
@@ -935,6 +1002,7 @@ class LitePetMonitorBot:
             ("addmember", self.cmd_addmember),
             ("removemember", self.cmd_removemember),
             ("setzone", self.cmd_setzone),
+            ("setpets", self.cmd_setpets),
             ("setkey", self.cmd_setkey),
             ("update", self.cmd_update),
             ("status", self.cmd_status),

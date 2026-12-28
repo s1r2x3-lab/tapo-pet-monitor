@@ -22,11 +22,11 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 MAX_TELEGRAM_VIDEO_BYTES = 49 * 1024 * 1024
 
 PET_VISION_PROMPT = (
-    "你是居家寵物監控分析助手。請觀察這張監視器截圖，判斷畫面中是否真的有寵物（貓、狗、鳥等），"
-    "以及寵物目前正在做什麼行為（例如：吃飯、喝水、上貓砂盆、睡覺、玩耍、散步、看鏡頭）。\n"
-    "若畫面只有人、家具、陰影或光線變化而沒有寵物，請務必將 has_pet 設為 false。\n"
+    "你是居家寵物監控分析助手。請仔細觀察這張監視器截圖，判斷畫面中是否出現指定的目標寵物，"
+    "並辨識每一隻出現的目標寵物目前正在做什麼行為（例如：吃飯、喝水、上廁所、睡覺、趴著休息、玩耍、走動、看鏡頭）。\n"
+    "若畫面只有人、家具、抱枕、陰影、光線變化，或沒有出現目標寵物，請務必將 has_pet 設為 false 且 matched_pets 設為 []。\n"
     "請嚴格只回傳 JSON 格式，不要加上 markdown 程式碼區塊：\n"
-    '{"has_pet": true或false, "pet_type": "貓咪/狗狗/鳥寶/無", "activity": "2~6字行為", "summary": "一句25字內親切繁中描述"}'
+    '{"has_pet": true或false, "matched_pets": ["出現的寵物名稱"], "pet_type": "寵物名稱(多隻用、分隔)", "activity": "2~8字行為", "summary": "一句30字內親切繁中描述"}'
 )
 
 
@@ -36,6 +36,7 @@ class VisionAnalysis:
     pet_type: str
     activity: str
     summary: str
+    matched_pets: list[str] = ()  # type: ignore[assignment]
 
 
 class TapoMediaClient:
@@ -256,12 +257,27 @@ class LiteGeminiAnalyzer:
     def enabled(self) -> bool:
         return bool(self.api_key)
 
-    async def analyze(self, image_bytes: bytes, zone_hint: str = "") -> VisionAnalysis | None:
+    async def analyze(
+        self,
+        image_bytes: bytes,
+        zone_hint: str = "",
+        pet_profiles: dict[str, str] | None = None,
+    ) -> VisionAnalysis | None:
         if not self.enabled:
             return None
         import httpx
 
         prompt = PET_VISION_PROMPT
+        if pet_profiles:
+            target_lines = "\n".join(
+                f"- {name}：{desc}" for name, desc in pet_profiles.items()
+            )
+            prompt += (
+                "\n\n【鎖定辨識目標（僅針對以下寵物辨識並回報名稱）】\n"
+                f"{target_lines}\n"
+                "請根據毛色與外觀精準辨識是哪一隻（或兩隻都在畫面中），"
+                "matched_pets 只能填寫上述清單中的名稱；若兩隻都出現，請同時列出並分別描述牠們的動作。"
+            )
         if zone_hint:
             prompt += f"\n補充線索：偵測到變動的區域為「{zone_hint}」。"
 
@@ -307,9 +323,22 @@ class LiteGeminiAnalyzer:
             data = json.loads(cleaned)
         except json.JSONDecodeError:
             return None
+        raw_matched = data.get("matched_pets")
+        matched_pets: list[str] = []
+        if isinstance(raw_matched, list):
+            matched_pets = [str(x).strip() for x in raw_matched if str(x).strip()]
+
+        has_pet = bool(data.get("has_pet", bool(matched_pets)))
+        pet_type = str(data.get("pet_type", "")).strip()
+        if matched_pets:
+            pet_type = "、".join(matched_pets)
+        elif not pet_type:
+            pet_type = "寵物" if has_pet else "無"
+
         return VisionAnalysis(
-            has_pet=bool(data.get("has_pet", True)),
-            pet_type=str(data.get("pet_type", "寵物")).strip() or "寵物",
+            has_pet=has_pet,
+            pet_type=pet_type,
             activity=str(data.get("activity", "")).strip(),
             summary=str(data.get("summary", "")).strip(),
+            matched_pets=matched_pets,
         )

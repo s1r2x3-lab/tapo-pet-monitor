@@ -92,22 +92,28 @@ class TestNasLite(unittest.TestCase):
             self.assertIn("p%40ss%2Fword", base.rtsp_url("stream1"))
 
             store = LiteConfigStore(base)
+            self.assertIn("白狗", store.config.pet_profiles)
+            self.assertIn("黃狗", store.config.pet_profiles)
+            store.set_pet_profiles({"小白": "白色狗狗", "小黃": "黃色狗狗"})
             self.assertTrue(store.add_member(2002))
             store.upsert_zone(ZoneRect("sofa", "沙發區", 0.2, 0.2, 0.8, 0.6))
             store.toggle_watch_zone("sofa")
 
             reloaded = LiteConfigStore(base)
             self.assertEqual(reloaded.config.allowed_chat_ids, {1001, 2002})
+            self.assertEqual(reloaded.config.pet_profiles, {"小白": "白色狗狗", "小黃": "黃色狗狗"})
             self.assertIn("sofa", reloaded.config.zones)
             self.assertEqual(reloaded.config.watch_zones, {"sofa"})
 
             parsed = LiteGeminiAnalyzer.parse_response(
-                '{"has_pet": true, "pet_type": "貓咪", "activity": "上貓砂盆", "summary": "貓咪正在貓砂盆如廁"}'
+                '{"has_pet": true, "matched_pets": ["白狗", "黃狗"], "pet_type": "白狗、黃狗", "activity": "一起玩耍", "summary": "白狗和黃狗正在客廳互動玩耍"}'
             )
             self.assertIsNotNone(parsed)
             assert parsed is not None
             self.assertTrue(parsed.has_pet)
-            self.assertEqual(parsed.activity, "上貓砂盆")
+            self.assertEqual(parsed.matched_pets, ["白狗", "黃狗"])
+            self.assertEqual(parsed.pet_type, "白狗、黃狗")
+            self.assertEqual(parsed.activity, "一起玩耍")
 
             storage = LiteEventStorage(":memory:")
             try:

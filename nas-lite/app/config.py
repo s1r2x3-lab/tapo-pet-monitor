@@ -146,6 +146,7 @@ class LiteRuntimeConfig:
     gemini_api_key: str = ""
     gemini_filter_pets_only: bool = True
     daily_report_time: str = "21:00"
+    pet_profiles: dict[str, str] = field(default_factory=dict)
     zones: dict[str, ZoneRect] = field(default_factory=dict)
     watch_zones: set[str] = field(default_factory=set)  # 空集合代表全畫面偵測
 
@@ -159,6 +160,7 @@ class LiteRuntimeConfig:
             "gemini_api_key": self.gemini_api_key,
             "gemini_filter_pets_only": self.gemini_filter_pets_only,
             "daily_report_time": self.daily_report_time,
+            "pet_profiles": dict(self.pet_profiles),
             "zones": {k: v.to_dict() for k, v in self.zones.items()},
             "watch_zones": sorted(self.watch_zones),
         }
@@ -179,6 +181,10 @@ class LiteConfigStore:
                 os.getenv("GEMINI_FILTER_PETS_ONLY", "true"), True
             ),
             daily_report_time=os.getenv("DAILY_REPORT_TIME", "21:00").strip(),
+            pet_profiles={
+                "白狗": "白色毛色的狗狗",
+                "黃狗": "黃色或米黃色毛色的狗狗",
+            },
             zones={
                 "left_area": ZoneRect("left_area", "畫面左側", 0.0, 0.0, 0.5, 1.0),
                 "right_area": ZoneRect("right_area", "畫面右側", 0.5, 0.0, 1.0, 1.0),
@@ -214,6 +220,14 @@ class LiteConfigStore:
             self.config.gemini_filter_pets_only = bool(raw["gemini_filter_pets_only"])
         if "daily_report_time" in raw:
             self.config.daily_report_time = str(raw["daily_report_time"]).strip()
+        if "pet_profiles" in raw and isinstance(raw["pet_profiles"], dict):
+            loaded_pets = {
+                str(k).strip(): str(v).strip()
+                for k, v in raw["pet_profiles"].items()
+                if str(k).strip() and str(v).strip()
+            }
+            if loaded_pets:
+                self.config.pet_profiles = loaded_pets
         if "zones" in raw and isinstance(raw["zones"], dict):
             loaded_zones = {}
             for k, v in raw["zones"].items():
@@ -250,6 +264,10 @@ class LiteConfigStore:
 
     def upsert_zone(self, zone: ZoneRect) -> None:
         self.config.zones[zone.key] = zone
+        self.save()
+
+    def set_pet_profiles(self, profiles: dict[str, str]) -> None:
+        self.config.pet_profiles = dict(profiles)
         self.save()
 
     def toggle_watch_zone(self, key: str) -> None:
