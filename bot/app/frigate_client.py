@@ -84,6 +84,10 @@ class FrigateClient:
                 chunks.append(chunk)
             return b"".join(chunks)
 
+    async def restart(self) -> None:
+        resp = await self._client.post("/api/restart", timeout=10.0)
+        resp.raise_for_status()
+
     async def get_status(self) -> FrigateStatus:
         try:
             resp = await self._client.get("/api/stats", timeout=8.0)

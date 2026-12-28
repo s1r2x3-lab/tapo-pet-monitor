@@ -94,10 +94,16 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
       - GEMINI_FILTER_FALSE_POSITIVES=${GEMINI_FILTER_FALSE_POSITIVES:-true}
+      - DAILY_REPORT_TIME=${DAILY_REPORT_TIME:-}
+      - GITHUB_REPO=${GITHUB_REPO:-s1r2x3-lab/tapo-pet-monitor}
+      - GITHUB_BRANCH=${GITHUB_BRANCH:-main}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
       - DB_PATH=/app/data/pet_events.db
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     volumes:
       - ./bot/data:/app/data
+      # 掛載 app 目錄，讓 Telegram /update 線上熱更新的程式碼在重啟後持久化生效
+      - ./bot/app:/app/app
     networks:
       - pet-monitor-net
 

@@ -74,6 +74,10 @@ class Settings:
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     gemini_filter_false_positives: bool = True
+    daily_report_time: str = ""
+    github_repo: str = "s1r2x3-lab/tapo-pet-monitor"
+    github_branch: str = "main"
+    github_token: str = ""
     db_path: str = "/app/data/pet_events.db"
     tz: str = "Asia/Taipei"
     log_level: str = "INFO"
@@ -133,6 +137,10 @@ class Settings:
             gemini_filter_false_positives=_parse_bool(
                 os.getenv("GEMINI_FILTER_FALSE_POSITIVES", "true"), True
             ),
+            daily_report_time=os.getenv("DAILY_REPORT_TIME", "").strip(),
+            github_repo=os.getenv("GITHUB_REPO", "s1r2x3-lab/tapo-pet-monitor").strip(),
+            github_branch=os.getenv("GITHUB_BRANCH", "main").strip() or "main",
+            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
             db_path=os.getenv("DB_PATH", "/app/data/pet_events.db").strip(),
             tz=os.getenv("TZ", "Asia/Taipei").strip(),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),

@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from app.config import Settings, resolve_tz
+from app.runtime_config import RuntimeConfig, RuntimeConfigStore
 from app.storage import EventStorage, StoredPetEvent
 
 
@@ -43,14 +44,20 @@ class PetEventProcessor:
         settings: Settings,
         storage: EventStorage,
         clock: Any = time.time,
+        runtime_store: RuntimeConfigStore | None = None,
     ) -> None:
         self.settings = settings
+        self.runtime_store = runtime_store
         self.storage = storage
         self._clock = clock
         self._tz = resolve_tz(settings.tz)
         self._muted_until: float = 0.0
         self._cooldowns: dict[tuple[str, str, str], float] = {}
         self._tracked_events: dict[str, _TrackedEventState] = {}
+
+    @property
+    def _cfg(self) -> RuntimeConfig | Settings:
+        return self.runtime_store.config if self.runtime_store is not None else self.settings
 
     def mute(self, minutes: int) -> datetime:
         until_ts = self._clock() + max(1, minutes) * 60
@@ -84,11 +91,11 @@ class PetEventProcessor:
             return []
 
         label = str(after.get("label", "")).strip().lower()
-        if label not in self.settings.pet_labels:
+        if label not in self._cfg.pet_labels:
             return []
 
         score = float(after.get("top_score") or after.get("score") or 0.0)
-        if score < self.settings.min_confidence:
+        if score < self._cfg.min_confidence:
             return []
 
         event_id = str(after.get("id", "")).strip()
@@ -121,8 +128,8 @@ class PetEventProcessor:
         self._cleanup_stale_states(now)
 
         # 若有設定 WATCH_ZONES，僅關注目標區域
-        if self.settings.watch_zones:
-            relevant_zones = [z for z in zones if z in self.settings.watch_zones]
+        if self._cfg.watch_zones:
+            relevant_zones = [z for z in zones if z in self._cfg.watch_zones]
             if not relevant_zones:
                 return []
         else:
@@ -184,7 +191,7 @@ class PetEventProcessor:
             duration = max(0.0, final_end - start_time)
             if (
                 not self.is_muted()
-                and self.settings.auto_send_clip
+                and self._cfg.auto_send_clip
                 and state.notified_snapshot
                 and not state.suppressed_by_ai
                 and has_clip
@@ -218,7 +225,7 @@ class PetEventProcessor:
 
     def _check_and_set_cooldown(self, key: tuple[str, str, str], now: float) -> bool:
         last_sent = self._cooldowns.get(key)
-        if last_sent is not None and (now - last_sent) < self.settings.notify_cooldown_seconds:
+        if last_sent is not None and (now - last_sent) < self._cfg.notify_cooldown_seconds:
             return False
         self._cooldowns[key] = now
         return True
@@ -240,18 +247,18 @@ class PetEventProcessor:
         event_time: float,
         event_id: str,
     ) -> str:
-        pet_name = html.escape(self.settings.display_label(label))
+        pet_name = html.escape(self._cfg.display_label(label))
         cam_name = html.escape(camera)
         time_str = datetime.fromtimestamp(event_time, tz=self._tz).strftime("%H:%M:%S")
 
         if new_zones:
             zone_names = "、".join(
-                html.escape(self.settings.display_zone(z)) for z in new_zones
+                html.escape(self._cfg.display_zone(z)) for z in new_zones
             )
             title = f"🐾 <b>偵測到{pet_name}進入【{zone_names}】</b>"
         elif zones:
             zone_names = "、".join(
-                html.escape(self.settings.display_zone(z)) for z in zones
+                html.escape(self._cfg.display_zone(z)) for z in zones
             )
             title = f"🐾 <b>偵測到{pet_name}出現在【{zone_names}】</b>"
         else:
@@ -277,12 +284,12 @@ class PetEventProcessor:
         end_time: float,
         event_id: str,
     ) -> str:
-        pet_name = html.escape(self.settings.display_label(label))
+        pet_name = html.escape(self._cfg.display_label(label))
         cam_name = html.escape(camera)
         duration = max(1, int(round(end_time - start_time)))
         start_str = datetime.fromtimestamp(start_time, tz=self._tz).strftime("%H:%M:%S")
         zone_text = (
-            "、".join(html.escape(self.settings.display_zone(z)) for z in zones)
+            "、".join(html.escape(self._cfg.display_zone(z)) for z in zones)
             if zones
             else "一般畫面"
         )
@@ -306,10 +313,10 @@ class PetEventProcessor:
         label_counts: Counter[str] = Counter()
         zone_counts: Counter[str] = Counter()
         for ev in events:
-            label_counts[self.settings.display_label(ev.label)] += 1
+            label_counts[self._cfg.display_label(ev.label)] += 1
             if ev.zones:
                 for z in ev.zones:
-                    zone_counts[self.settings.display_zone(z)] += 1
+                    zone_counts[self._cfg.display_zone(z)] += 1
             else:
                 zone_counts["未劃分區域"] += 1
 
@@ -331,9 +338,9 @@ class PetEventProcessor:
         lines.append("<b>🕒 最近 5 筆活動：</b>")
         for ev in events[:5]:
             t_str = datetime.fromtimestamp(ev.start_time, tz=self._tz).strftime("%H:%M")
-            pet_name = html.escape(self.settings.display_label(ev.label))
+            pet_name = html.escape(self._cfg.display_label(ev.label))
             z_str = (
-                "、".join(html.escape(self.settings.display_zone(z)) for z in ev.zones)
+                "、".join(html.escape(self._cfg.display_zone(z)) for z in ev.zones)
                 if ev.zones
                 else "畫面內"
             )
