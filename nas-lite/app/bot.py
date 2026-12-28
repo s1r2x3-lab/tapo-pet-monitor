@@ -91,14 +91,18 @@ class LitePetMonitorBot:
 
     async def _motion_monitor_loop(self) -> None:
         stream_url = self.settings.rtsp_url("stream2")
+        retry_delay = 5.0
         while True:
             proc: asyncio.subprocess.Process | None = None
+            got_any_frame = False
             try:
                 cmd = [
                     "ffmpeg",
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-user_agent",
+                    "LibVLC/3.0.20",
                     "-rtsp_transport",
                     "tcp",
                     "-i",
@@ -118,8 +122,6 @@ class LitePetMonitorBot:
                 )
                 assert proc.stdout is not None
                 prev_frame: bytes | None = None
-                self._stream_connected = True
-                logger.info("已連上 Tapo 子串流，開始 1-FPS 輕量寵物動態偵測。")
 
                 while True:
                     try:
@@ -128,6 +130,12 @@ class LitePetMonitorBot:
                         )
                     except (asyncio.IncompleteReadError, asyncio.TimeoutError):
                         break
+
+                    if not got_any_frame:
+                        got_any_frame = True
+                        retry_delay = 5.0
+                        self._stream_connected = True
+                        logger.info("已連上 Tapo 子串流，開始 1-FPS 輕量寵物動態偵測。")
 
                     if prev_frame is not None:
                         match = evaluate_motion(
@@ -152,14 +160,29 @@ class LitePetMonitorBot:
                     proc.kill()
                 break
             except Exception as exc:
-                logger.warning("Tapo 串流監控發生異常，5 秒後自動重連：%s", exc)
+                logger.warning("Tapo 串流監控發生異常：%s", exc)
             finally:
                 self._stream_connected = False
-                if proc and proc.returncode is None:
-                    proc.kill()
+                if proc is not None:
+                    if proc.returncode is None:
+                        proc.kill()
+                    err_text = ""
+                    if proc.stderr is not None:
+                        try:
+                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+                            err_text = err_bytes.decode("utf-8", errors="replace").strip()
+                        except Exception:
+                            pass
                     await proc.wait()
+                    if not got_any_frame:
+                        retry_delay = min(60.0, retry_delay * 2.0)
+                        logger.warning(
+                            "Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
+                            err_text or "無資料",
+                            retry_delay,
+                        )
 
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(retry_delay)
 
     async def _handle_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
         if self._app is None:
