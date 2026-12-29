@@ -23,18 +23,40 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 MAX_TELEGRAM_VIDEO_BYTES = 49 * 1024 * 1024
 
 PET_VISION_PROMPT = (
-    "你是專業的居家狗狗行為與健康狀態分析助手。你可能會收到 1 張或連續 3 張（間隔約 1.5 秒，依時間順序排列）的監視器截圖。\n"
+    "你是專業的居家寵物行為與健康狀態分析助手。你可能會收到 1 張或連續 3 張（間隔約 1.5 秒，依時間順序排列）的監視器截圖。\n"
+    "【重要原則：只偵測目標寵物，絕對不要追蹤、回報或描述畫面中的人類！】\n"
     "請對比連續畫面中的位置、姿勢、耳朵、尾巴與周圍物品（飯碗、水盆、尿墊、門口、家具），精準判斷：\n"
-    "1. 畫面中是否出現指定的目標寵物（若只有人、家具、抱枕、陰影或光線變化，務必將 has_pet 設為 false 且 matched_pets 設為 []）。\n"
-    "2. 姿勢（posture）：從「趴睡、坐著、站立、走動、奔跑打鬧、低頭進食/喝水、蹲姿如廁」中選最貼近的一項。\n"
-    "3. 情緒狀態（emotion）：從「放鬆、開心、警戒、焦慮、異常」中選一項。\n"
-    "4. 具體行為（activity）：2~8字，例如「正在吃飯、喝水中、上廁所、趴著睡覺、客廳走動、路過畫面、焦慮踱步、咬家具」。\n"
-    "5. 異常警示（is_anomaly）：僅在出現咬家具拆家、激烈打架、疑似嘔吐/不適、危險攀爬或明顯焦慮踱步抓門時設為 true，並填寫簡短 anomaly_reason。\n"
+    "1. has_pet / matched_pets：畫面中是否出現指定的目標寵物（若只有人、人臉、手腳、背影、家具、抱枕、陰影或光線變化，務必將 has_pet 設為 false 且 matched_pets 設為 []，絕不可把人誤判為寵物）。\n"
+    "2. has_person：畫面中是否出現任何人類（包含人臉、身體、手、腳、背影或走動的人影），有則 true，沒有則 false。\n"
+    "3. pet_is_moving：在連續畫面中，目標寵物本身是否有明顯移動、改變姿勢或正在活動？若變動只是人走動、開關門或光影變化，而目標寵物全程靜止／趴睡不動，請設為 false。\n"
+    "4. 姿勢（posture）：從「趴睡、坐著、站立、走動、奔跑打鬧、低頭進食/喝水、蹲姿如廁」中選最貼近的一項。\n"
+    "5. 情緒狀態（emotion）：從「放鬆、開心、警戒、焦慮、異常」中選一項。\n"
+    "6. 具體行為（activity）：2~8字，例如「正在吃飯、喝水中、上廁所、趴著睡覺、客廳走動、路過畫面、焦慮踱步、咬家具」，不可提及人類。\n"
+    "7. 異常警示（is_anomaly）：僅在目標寵物出現咬家具拆家、激烈打架、疑似嘔吐/不適、危險攀爬或明顯焦慮踱步抓門時設為 true，並填寫簡短 anomaly_reason。\n"
+    "8. summary：一句35字內親切繁中描述，只描述寵物行為，完全不要提及或追蹤人類。\n"
     "請嚴格只回傳 JSON 格式，不要加上 markdown 程式碼區塊：\n"
-    '{"has_pet": true或false, "matched_pets": ["出現的寵物名稱"], "pet_type": "寵物名稱(多隻用、分隔)", '
+    '{"has_pet": true或false, "has_person": false, "pet_is_moving": true, '
+    '"matched_pets": ["出現的寵物名稱"], "pet_type": "寵物名稱(多隻用、分隔)", '
     '"posture": "姿勢", "emotion": "情緒", "activity": "2~8字行為", '
     '"is_anomaly": false, "anomaly_reason": "", "summary": "一句35字內親切繁中描述"}'
 )
+
+HUMAN_LABEL_KEYWORDS = {
+    "人",
+    "人類",
+    "人物",
+    "人影",
+    "主人",
+    "家人",
+    "陌生人",
+    "person",
+    "human",
+    "people",
+    "man",
+    "woman",
+    "無",
+    "none",
+}
 
 
 @dataclass(frozen=True)
@@ -48,6 +70,39 @@ class VisionAnalysis:
     emotion: str = ""
     is_anomaly: bool = False
     anomaly_reason: str = ""
+    has_person: bool = False
+    pet_is_moving: bool = True
+
+
+def evaluate_pet_only_filter(
+    vision: VisionAnalysis | None,
+    *,
+    analyzer_enabled: bool,
+    filter_pets_only: bool,
+    ignore_when_person_present: bool,
+    pet_profiles: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """嚴格判定是否為純寵物事件，避免誤報或追蹤人類（採 fail-closed 策略）。"""
+    if not filter_pets_only:
+        if vision is not None and ignore_when_person_present and vision.has_person:
+            return False, "畫面中出現人類（已開啟有人入鏡略過）"
+        return True, ""
+
+    if not analyzer_enabled:
+        return False, "尚未設定 Gemini API Key，為避免追蹤人類已略過未驗證動態"
+    if vision is None:
+        return False, "Gemini 分析失敗，為避免誤報人類已略過未驗證動態"
+    if ignore_when_person_present and vision.has_person:
+        return False, "畫面中出現人類（已開啟有人入鏡略過）"
+    if not vision.has_pet:
+        return False, f"未出現目標寵物（{vision.summary or '非寵物'}）"
+    if pet_profiles:
+        matched = [p for p in vision.matched_pets if p in pet_profiles]
+        if not matched and vision.pet_type not in pet_profiles:
+            return False, "未符合鎖定的目標寵物清單"
+    if vision.has_person and not vision.pet_is_moving:
+        return False, "變動由人類造成且寵物靜止未活動，已略過"
+    return True, ""
 
 
 class TapoMediaClient:
@@ -382,13 +437,16 @@ class LiteGeminiAnalyzer:
                 resp = await client.post(url, params={"key": self.api_key}, json=payload)
                 resp.raise_for_status()
                 text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return self.parse_response(text)
+                allowed = set(pet_profiles.keys()) if pet_profiles else None
+                return self.parse_response(text, allowed_pets=allowed)
         except Exception as exc:
-            logger.warning("Gemini 分析失敗（將退回純動態通知）：%s", exc)
+            logger.warning("Gemini 分析失敗（若已開啟只測寵物模式將略過此動態，避免誤報人影）：%s", exc)
             return None
 
     @staticmethod
-    def parse_response(raw_text: str) -> VisionAnalysis | None:
+    def parse_response(
+        raw_text: str, *, allowed_pets: set[str] | None = None
+    ) -> VisionAnalysis | None:
         cleaned = raw_text.strip()
         if cleaned.startswith("```"):
             cleaned = cleaned.strip("`")
@@ -398,17 +456,43 @@ class LiteGeminiAnalyzer:
             data = json.loads(cleaned)
         except json.JSONDecodeError:
             return None
+        if not isinstance(data, dict):
+            return None
+
         raw_matched = data.get("matched_pets")
         matched_pets: list[str] = []
         if isinstance(raw_matched, list):
-            matched_pets = [str(x).strip() for x in raw_matched if str(x).strip()]
+            for item in raw_matched:
+                name = str(item).strip()
+                if not name or name.lower() in HUMAN_LABEL_KEYWORDS:
+                    continue
+                if allowed_pets is not None and name not in allowed_pets:
+                    continue
+                if name not in matched_pets:
+                    matched_pets.append(name)
 
+        has_person = bool(data.get("has_person", False))
+        pet_is_moving = bool(data.get("pet_is_moving", True))
         has_pet = bool(data.get("has_pet", bool(matched_pets)))
         pet_type = str(data.get("pet_type", "")).strip()
-        if matched_pets:
-            pet_type = "、".join(matched_pets)
-        elif not pet_type:
-            pet_type = "寵物" if has_pet else "無"
+
+        if pet_type.lower() in HUMAN_LABEL_KEYWORDS and not matched_pets:
+            has_pet = False
+            pet_type = "無"
+
+        if allowed_pets is not None:
+            if matched_pets:
+                pet_type = "、".join(matched_pets)
+            elif pet_type in allowed_pets and has_pet:
+                matched_pets = [pet_type]
+            else:
+                has_pet = False
+                pet_type = "無"
+        else:
+            if matched_pets:
+                pet_type = "、".join(matched_pets)
+            elif not pet_type:
+                pet_type = "寵物" if has_pet else "無"
 
         return VisionAnalysis(
             has_pet=has_pet,
@@ -420,4 +504,6 @@ class LiteGeminiAnalyzer:
             emotion=str(data.get("emotion", "")).strip(),
             is_anomaly=bool(data.get("is_anomaly", False)),
             anomaly_reason=str(data.get("anomaly_reason", "")).strip(),
+            has_person=has_person,
+            pet_is_moving=pet_is_moving,
         )

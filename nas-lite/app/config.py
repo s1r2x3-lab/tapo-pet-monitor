@@ -145,6 +145,7 @@ class LiteRuntimeConfig:
     clip_duration_seconds: int = 12
     gemini_api_key: str = ""
     gemini_filter_pets_only: bool = True
+    ignore_when_person_present: bool = True
     burst_analysis_enabled: bool = True
     daily_report_time: str = "21:00"
     pet_profiles: dict[str, str] = field(default_factory=dict)
@@ -160,6 +161,7 @@ class LiteRuntimeConfig:
             "clip_duration_seconds": self.clip_duration_seconds,
             "gemini_api_key": self.gemini_api_key,
             "gemini_filter_pets_only": self.gemini_filter_pets_only,
+            "ignore_when_person_present": self.ignore_when_person_present,
             "burst_analysis_enabled": self.burst_analysis_enabled,
             "daily_report_time": self.daily_report_time,
             "pet_profiles": dict(self.pet_profiles),
@@ -181,6 +183,9 @@ class LiteConfigStore:
             gemini_api_key=base.gemini_api_key,
             gemini_filter_pets_only=_parse_bool(
                 os.getenv("GEMINI_FILTER_PETS_ONLY", "true"), True
+            ),
+            ignore_when_person_present=_parse_bool(
+                os.getenv("IGNORE_WHEN_PERSON_PRESENT", "true"), True
             ),
             daily_report_time=os.getenv("DAILY_REPORT_TIME", "21:00").strip(),
             pet_profiles={
@@ -220,6 +225,8 @@ class LiteConfigStore:
             self.config.gemini_api_key = str(raw["gemini_api_key"]).strip()
         if "gemini_filter_pets_only" in raw:
             self.config.gemini_filter_pets_only = bool(raw["gemini_filter_pets_only"])
+        if "ignore_when_person_present" in raw:
+            self.config.ignore_when_person_present = bool(raw["ignore_when_person_present"])
         if "burst_analysis_enabled" in raw:
             self.config.burst_analysis_enabled = bool(raw["burst_analysis_enabled"])
         if "daily_report_time" in raw:

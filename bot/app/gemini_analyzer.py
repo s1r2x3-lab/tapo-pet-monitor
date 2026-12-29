@@ -15,8 +15,9 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 PET_VISION_PROMPT = (
     "你是居家寵物監控分析助手。請觀察這張監視器截圖，判斷畫面中是否真的有寵物（貓、狗、鳥等），"
     "以及寵物目前正在做什麼行為（例如：吃飯、喝水、上貓砂盆、睡覺、玩耍、散步、看鏡頭）。\n"
+    "重要：只偵測寵物，絕對不要追蹤、回報或描述人類；若畫面中只有人或人影，務必將 has_pet 設為 false。\n"
     "請嚴格只回傳 JSON 格式，不要加上 markdown 程式碼區塊，欄位如下：\n"
-    '{"has_pet": true或false, "activity": "簡短動作(2~6字)", "summary": "一句自然親切的繁體中文描述(25字內)"}'
+    '{"has_pet": true或false, "activity": "簡短動作(2~6字)", "summary": "一句自然親切的繁體中文描述(25字內，勿提及人類)"}'
 )
 
 
@@ -123,7 +124,7 @@ class GeminiPetAnalyzer:
             logger.warning("無法解析 Gemini 回傳的 JSON：%s", raw_text[:120])
             return None
 
-        has_pet = bool(parsed.get("has_pet", True))
+        has_pet = bool(parsed.get("has_pet", False))
         activity = str(parsed.get("activity", "")).strip()
         summary = str(parsed.get("summary", "")).strip()
         return PetVisionResult(has_pet=has_pet, activity=activity, summary=summary)

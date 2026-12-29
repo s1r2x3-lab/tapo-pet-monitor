@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.config import BaseSettings, LiteConfigStore, ZoneRect, resolve_tz
-from app.media import LiteGeminiAnalyzer
+from app.media import LiteGeminiAnalyzer, VisionAnalysis, evaluate_pet_only_filter
 from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion
 from app.storage import LiteEventStorage
 from app.updater import LiteGitHubUpdater
@@ -168,6 +168,121 @@ class TestNasLite(unittest.TestCase):
             self.assertEqual((app_dir / "bot.py").read_text(encoding="utf-8"), "X = 2\n")
             self.assertEqual(updater.consume_just_updated_notice(), "abcdef1")
             self.assertIsNone(updater.consume_just_updated_notice())
+
+    def test_strict_pet_only_filter_blocks_humans_and_fail_closed(self) -> None:
+        profiles = {"白狗": "白色狗狗", "黃狗": "黃色狗狗"}
+
+        # 1. 僅人類入鏡 -> 必須過濾
+        person_only = LiteGeminiAnalyzer.parse_response(
+            '{"has_pet": false, "has_person": true, "pet_is_moving": false, '
+            '"matched_pets": [], "pet_type": "人", "summary": "有人經過客廳"}',
+            allowed_pets=set(profiles.keys()),
+        )
+        self.assertIsNotNone(person_only)
+        assert person_only is not None
+        self.assertFalse(person_only.has_pet)
+        self.assertTrue(person_only.has_person)
+        ok, _ = evaluate_pet_only_filter(
+            person_only,
+            analyzer_enabled=True,
+            filter_pets_only=True,
+            ignore_when_person_present=True,
+            pet_profiles=profiles,
+        )
+        self.assertFalse(ok)
+
+        # 2. Gemini 誤把「人」填進 matched_pets / pet_type -> 解析器應強制踢除
+        bad_human_match = LiteGeminiAnalyzer.parse_response(
+            '{"has_pet": true, "has_person": true, "matched_pets": ["人"], "pet_type": "person"}',
+            allowed_pets=set(profiles.keys()),
+        )
+        self.assertIsNotNone(bad_human_match)
+        assert bad_human_match is not None
+        self.assertFalse(bad_human_match.has_pet)
+        self.assertEqual(bad_human_match.matched_pets, [])
+
+        # 3. 有人在畫面 + 狗狗也在畫面：開啟 ignore_when_person_present 時必須略過
+        dog_with_person = VisionAnalysis(
+            has_pet=True,
+            pet_type="白狗",
+            activity="客廳走動",
+            summary="白狗正在客廳走動",
+            matched_pets=["白狗"],
+            has_person=True,
+            pet_is_moving=True,
+        )
+        ok_strict, _ = evaluate_pet_only_filter(
+            dog_with_person,
+            analyzer_enabled=True,
+            filter_pets_only=True,
+            ignore_when_person_present=True,
+            pet_profiles=profiles,
+        )
+        self.assertFalse(ok_strict)
+
+        # 若關閉 ignore_when_person_present，寵物真的有動才放行；人走過但狗靜止仍略過
+        ok_relaxed_moving, _ = evaluate_pet_only_filter(
+            dog_with_person,
+            analyzer_enabled=True,
+            filter_pets_only=True,
+            ignore_when_person_present=False,
+            pet_profiles=profiles,
+        )
+        self.assertTrue(ok_relaxed_moving)
+
+        person_walkby_dog_sleeping = VisionAnalysis(
+            has_pet=True,
+            pet_type="白狗",
+            activity="趴著睡覺",
+            summary="白狗在角落趴睡",
+            matched_pets=["白狗"],
+            has_person=True,
+            pet_is_moving=False,
+        )
+        ok_walkby, _ = evaluate_pet_only_filter(
+            person_walkby_dog_sleeping,
+            analyzer_enabled=True,
+            filter_pets_only=True,
+            ignore_when_person_present=False,
+            pet_profiles=profiles,
+        )
+        self.assertFalse(ok_walkby)
+
+        # 4. Fail-closed：未設定 API Key 或 Gemini API 呼叫失敗時，不可退回純動態通知拍到人
+        ok_no_key, _ = evaluate_pet_only_filter(
+            None,
+            analyzer_enabled=False,
+            filter_pets_only=True,
+            ignore_when_person_present=True,
+            pet_profiles=profiles,
+        )
+        self.assertFalse(ok_no_key)
+
+        ok_api_fail, _ = evaluate_pet_only_filter(
+            None,
+            analyzer_enabled=True,
+            filter_pets_only=True,
+            ignore_when_person_present=True,
+            pet_profiles=profiles,
+        )
+        self.assertFalse(ok_api_fail)
+
+        # 5. 純目標寵物（無人）-> 正常放行
+        pure_dog = LiteGeminiAnalyzer.parse_response(
+            '{"has_pet": true, "has_person": false, "pet_is_moving": true, '
+            '"matched_pets": ["黃狗"], "pet_type": "黃狗", "posture": "低頭進食/喝水", '
+            '"emotion": "開心", "activity": "正在吃飯", "summary": "黃狗正在碗前開心地吃飯"}',
+            allowed_pets=set(profiles.keys()),
+        )
+        self.assertIsNotNone(pure_dog)
+        ok_pure, _ = evaluate_pet_only_filter(
+            pure_dog,
+            analyzer_enabled=True,
+            filter_pets_only=True,
+            ignore_when_person_present=True,
+            pet_profiles=profiles,
+        )
+        self.assertTrue(ok_pure)
 
 
 if __name__ == "__main__":

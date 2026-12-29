@@ -39,6 +39,7 @@ from app.media import (
     LiteGeminiAnalyzer,
     TapoMediaClient,
     TapoOnvifPtzClient,
+    evaluate_pet_only_filter,
 )
 from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion
 from app.storage import LiteEventRecord, LiteEventStorage
@@ -91,6 +92,7 @@ class LitePetMonitorBot:
         self._last_alert_ts = 0.0
         self._recording_lock = asyncio.Lock()
         self._last_daily_sent = ""
+        self._missing_key_warned = False
 
     @property
     def cfg(self):
@@ -204,6 +206,24 @@ class LitePetMonitorBot:
     async def _handle_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
         if self._app is None:
             return
+        if self.cfg.gemini_filter_pets_only and not self.analyzer.enabled:
+            logger.warning("尚未設定 Gemini API Key，已啟用「只測寵物」模式故略過未驗證動態（避免拍到人）。")
+            if not self._missing_key_warned:
+                self._missing_key_warned = True
+                try:
+                    await self._app.bot.send_message(
+                        chat_id=self.settings.telegram_chat_id,
+                        text=(
+                            "⚠️ <b>目前尚未設定 Gemini API Key</b>\n"
+                            "為避免誤拍或追蹤人類，系統已暫停推播未驗證的動態畫面。\n"
+                            "請輸入 <code>/setkey 你的GEMINI_API_KEY</code> 即可啟用純寵物偵測！"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+            return
+
         try:
             if self.analyzer.enabled and self.cfg.burst_analysis_enabled:
                 frames = await self.media.capture_burst_frames(count=3, interval_seconds=1.5)
@@ -227,23 +247,33 @@ class LitePetMonitorBot:
         emotion = ""
         is_anomaly = False
         anomaly_reason = ""
+        vision = None
         if self.analyzer.enabled:
             vision = await self.analyzer.analyze(
                 frames,
                 zone_hint=zone_hint,
                 pet_profiles=self.cfg.pet_profiles,
             )
-            if vision is not None:
-                if not vision.has_pet and self.cfg.gemini_filter_pets_only:
-                    logger.info("Gemini 判定未出現目標寵物（%s），已過濾誤報。", vision.summary)
-                    return
-                pet_type = vision.pet_type or "寵物"
-                activity = vision.activity
-                summary = vision.summary
-                posture = vision.posture
-                emotion = vision.emotion
-                is_anomaly = vision.is_anomaly
-                anomaly_reason = vision.anomaly_reason
+
+        accepted, reject_reason = evaluate_pet_only_filter(
+            vision,
+            analyzer_enabled=self.analyzer.enabled,
+            filter_pets_only=self.cfg.gemini_filter_pets_only,
+            ignore_when_person_present=self.cfg.ignore_when_person_present,
+            pet_profiles=self.cfg.pet_profiles,
+        )
+        if not accepted:
+            logger.info("已略過本次動態觸發：%s", reject_reason)
+            return
+
+        if vision is not None:
+            pet_type = vision.pet_type or "寵物"
+            activity = vision.activity
+            summary = vision.summary
+            posture = vision.posture
+            emotion = vision.emotion
+            is_anomaly = vision.is_anomaly
+            anomaly_reason = vision.anomaly_reason
 
         now_ts = time.time()
         event_id = self.storage.add_event(
@@ -461,10 +491,16 @@ class LitePetMonitorBot:
             if c.watch_zones
             else "全畫面偵測"
         )
-        ai_desc = (
-            f"🟢 開啟（只推寵物：{'開' if c.gemini_filter_pets_only else '關'}）"
-            if self.analyzer.enabled
-            else "⚪ 未啟用（輸入 /setkey 開啟）"
+        if self.analyzer.enabled:
+            ai_desc = f"🟢 開啟（只測寵物：{'開' if c.gemini_filter_pets_only else '關'}）"
+        elif c.gemini_filter_pets_only:
+            ai_desc = "⚠️ 未設 Key（已暫停純動態推播，請輸入 /setkey 開啟純寵物偵測）"
+        else:
+            ai_desc = "⚪ 未啟用（輸入 /setkey 開啟）"
+        person_desc = (
+            "🟢 嚴格略過（有人入鏡不拍不錄）"
+            if c.ignore_when_person_present
+            else "🟡 僅濾純人影／人走過（寵物動才通知）"
         )
         pets_desc = "、".join(
             f"{k}（{v}）" for k, v in c.pet_profiles.items()
@@ -473,6 +509,7 @@ class LitePetMonitorBot:
             "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
             "（所有調整皆立即生效並永久保存於 NAS）\n\n"
             f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
+            f"• 防拍人保護：{person_desc}\n"
             f"• AI 分析模式：{'🎞️ 3連拍動作判斷' if c.burst_analysis_enabled else '📸 單張快速判斷'}\n"
             f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>（越低越靈敏）\n"
             f"• 防洗版冷卻時間：<b>{c.cooldown_seconds} 秒</b>\n"
@@ -487,23 +524,29 @@ class LitePetMonitorBot:
             [
                 [
                     InlineKeyboardButton(
+                        f"🐾 只測寵物：{'開' if c.gemini_filter_pets_only else '關'}",
+                        callback_data="cfg:toggle_ai",
+                    ),
+                    InlineKeyboardButton(
+                        f"🚫 有人不拍：{'開' if c.ignore_when_person_present else '關'}",
+                        callback_data="cfg:toggle_no_person",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
                         f"🎬 自動錄影：{'開' if c.auto_record_clip else '關'}",
                         callback_data="cfg:toggle_rec",
                     ),
                     InlineKeyboardButton(
-                        f"🤖 AI過濾：{'開' if c.gemini_filter_pets_only else '關'}",
-                        callback_data="cfg:toggle_ai",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
                         f"🎞️ 3連拍動作：{'開' if c.burst_analysis_enabled else '關'}",
                         callback_data="cfg:toggle_burst",
                     ),
-                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
                 ],
                 [
+                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
                     InlineKeyboardButton("🎚️ 靈敏度", callback_data="cfg:menu_sens"),
+                ],
+                [
                     InlineKeyboardButton("⏱️ 冷卻秒數", callback_data="cfg:menu_cd"),
                     InlineKeyboardButton("🎞️ 短片秒數", callback_data="cfg:menu_len"),
                 ],
@@ -876,8 +919,9 @@ class LitePetMonitorBot:
             return
         self.cfg.gemini_api_key = val
         self.analyzer.api_key = val
+        self._missing_key_warned = False
         self.store.save()
-        await update.effective_chat.send_message("✅ 已更新 Gemini API Key 並啟用寵物行為辨識（原訊息已自動刪除保護）。")  # type: ignore[union-attr]
+        await update.effective_chat.send_message("✅ 已更新 Gemini API Key 並啟用純寵物偵測與行為辨識（原訊息已自動刪除保護）。")  # type: ignore[union-attr]
 
     @_authorized_only
     async def cmd_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -945,12 +989,18 @@ class LitePetMonitorBot:
         stream_str = "🟢 串流連線正常" if self._stream_connected else "🟡 連線中 / 重連中"
         ai_str = f"🟢 已啟用 ({self.settings.gemini_model})" if self.analyzer.enabled else "⚪ 未啟用"
         pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "全部寵物"
+        person_str = (
+            "🟢 嚴格略過（有人入鏡不拍不錄）"
+            if self.cfg.ignore_when_person_present
+            else "🟡 僅濾純人影／人走過"
+        )
         lines = [
             "🩺 <b>QNAP TS-131P 本機直跑系統狀態</b>",
             f"• Tapo 串流監控：{stream_str}",
             f"• Tapo 位址：<code>{html.escape(self.settings.tapo_ip)}</code>",
             f"• Gemini 行為判讀：{ai_str}",
             f"• 鎖定辨識目標：<b>{html.escape(pets_str)}</b>",
+            f"• 防拍人保護：{person_str}",
             f"• 錄影儲存目錄：<code>{html.escape(self.settings.clips_dir)}</code>",
             f"• 錄影保留天數：{self.settings.retention_days} 天",
             f"• 每日定時日報：{self.cfg.daily_report_time or '關閉'}",
@@ -1019,7 +1069,19 @@ class LitePetMonitorBot:
         elif data == "cfg:toggle_ai":
             self.cfg.gemini_filter_pets_only = not self.cfg.gemini_filter_pets_only
             self.store.save()
-            await q.answer("已更新 AI 誤判過濾")
+            await q.answer(
+                "已開啟「只測寵物」模式" if self.cfg.gemini_filter_pets_only else "已關閉「只測寵物」過濾"
+            )
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_no_person":
+            self.cfg.ignore_when_person_present = not self.cfg.ignore_when_person_present
+            self.store.save()
+            await q.answer(
+                "已開啟「有人入鏡略過」（絕不拍人）"
+                if self.cfg.ignore_when_person_present
+                else "已切換為僅過濾純人影／人走過"
+            )
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_burst":
