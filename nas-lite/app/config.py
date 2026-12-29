@@ -176,6 +176,17 @@ class LiteRuntimeConfig:
         }
 
 
+DEFAULT_PET_PROFILES: dict[str, str] = {
+    "Natasha": "白色毛色的狗狗",
+    "Wanda": "黃色或米黃色毛色的狗狗",
+}
+
+LEGACY_PET_NAME_MAP: dict[str, str] = {
+    "白狗": "Natasha",
+    "黃狗": "Wanda",
+}
+
+
 class LiteConfigStore:
     def __init__(self, base: BaseSettings, store_path: Path | None = None) -> None:
         self.base = base
@@ -199,10 +210,7 @@ class LiteConfigStore:
                 os.getenv("CHECKIN_SEND_PERIODIC_PHOTO", "false"), False
             ),
             daily_report_time=os.getenv("DAILY_REPORT_TIME", "21:00").strip(),
-            pet_profiles={
-                "白狗": "白色毛色的狗狗",
-                "黃狗": "黃色或米黃色毛色的狗狗",
-            },
+            pet_profiles=dict(DEFAULT_PET_PROFILES),
             zones={
                 "left_area": ZoneRect("left_area", "畫面左側", 0.0, 0.0, 0.5, 1.0),
                 "right_area": ZoneRect("right_area", "畫面右側", 0.5, 0.0, 1.0, 1.0),
@@ -220,6 +228,7 @@ class LiteConfigStore:
             logger.warning("讀取 lite_settings.json 失敗：%s", exc)
             return
 
+        migrated = False
         if "allowed_chat_ids" in raw:
             ids = {int(x) for x in raw["allowed_chat_ids"]}
             ids.add(self.base.telegram_chat_id)
@@ -249,11 +258,16 @@ class LiteConfigStore:
         if "daily_report_time" in raw:
             self.config.daily_report_time = str(raw["daily_report_time"]).strip()
         if "pet_profiles" in raw and isinstance(raw["pet_profiles"], dict):
-            loaded_pets = {
-                str(k).strip(): str(v).strip()
-                for k, v in raw["pet_profiles"].items()
-                if str(k).strip() and str(v).strip()
-            }
+            loaded_pets: dict[str, str] = {}
+            for k, v in raw["pet_profiles"].items():
+                key = str(k).strip()
+                val = str(v).strip()
+                if not key or not val:
+                    continue
+                if key in LEGACY_PET_NAME_MAP:
+                    key = LEGACY_PET_NAME_MAP[key]
+                    migrated = True
+                loaded_pets[key] = val
             if loaded_pets:
                 self.config.pet_profiles = loaded_pets
         if "zones" in raw and isinstance(raw["zones"], dict):
@@ -266,6 +280,8 @@ class LiteConfigStore:
                 self.config.zones = loaded_zones
         if "watch_zones" in raw and isinstance(raw["watch_zones"], list):
             self.config.watch_zones = {str(x).strip().lower() for x in raw["watch_zones"] if str(x).strip()}
+        if migrated:
+            self.save()
 
     def save(self) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)

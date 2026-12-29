@@ -33,7 +33,14 @@ from telegram.ext import (
     filters,
 )
 
-from app.config import BaseSettings, LiteConfigStore, ZoneRect, resolve_tz
+from app.config import (
+    DEFAULT_PET_PROFILES,
+    LEGACY_PET_NAME_MAP,
+    BaseSettings,
+    LiteConfigStore,
+    ZoneRect,
+    resolve_tz,
+)
 from app.media import (
     MAX_TELEGRAM_VIDEO_BYTES,
     LiteGeminiAnalyzer,
@@ -115,12 +122,18 @@ class LitePetMonitorBot:
         self._skipped_count = 0
         self._last_event_summary = "尚無動態觸發"
 
+    @staticmethod
+    def _normalize_pet_display(raw_pet_type: str) -> str:
+        parts = [LEGACY_PET_NAME_MAP.get(p.strip(), p.strip()) for p in raw_pet_type.split("、") if p.strip()]
+        return "、".join(parts) if parts else raw_pet_type
+
     def _seed_presence_from_today(self) -> None:
         try:
             for ev in self.storage.get_today_events():
                 for part in [p.strip() for p in ev.pet_type.split("、") if p.strip()]:
+                    mapped = LEGACY_PET_NAME_MAP.get(part, part)
                     self.presence.seed_last_seen(
-                        part,
+                        mapped,
                         timestamp=ev.timestamp,
                         posture=ev.posture,
                         emotion=ev.emotion,
@@ -883,9 +896,10 @@ class LitePetMonitorBot:
         emotion_counts: Counter[str] = Counter()
         anomalies: list[LiteEventRecord] = []
         for ev in events:
-            # 若同時出現多隻（例如「白狗、黃狗」），分別計入各自統計次數
-            parts = [p.strip() for p in ev.pet_type.split("、") if p.strip()]
-            for p in parts or [ev.pet_type]:
+            # 若同時出現多隻（例如「Natasha、Wanda」），分別計入各自統計次數
+            norm_type = self._normalize_pet_display(ev.pet_type)
+            parts = [p.strip() for p in norm_type.split("、") if p.strip()]
+            for p in parts or [norm_type]:
                 pet_counts[p] += 1
             if ev.emotion:
                 emotion_counts[ev.emotion] += 1
@@ -916,8 +930,9 @@ class LitePetMonitorBot:
             lines.append("<b>🚨 異常紀錄：</b>")
             for ev in anomalies[:3]:
                 t_str = datetime.fromtimestamp(ev.timestamp, tz=self.tz).strftime("%H:%M")
+                norm_name = self._normalize_pet_display(ev.pet_type)
                 lines.append(
-                    f"• {t_str} {html.escape(ev.pet_type)}：{html.escape(ev.anomaly_reason or ev.activity)}"
+                    f"• {t_str} {html.escape(norm_name)}：{html.escape(ev.anomaly_reason or ev.activity)}"
                 )
 
         lines.append("")
@@ -927,7 +942,8 @@ class LitePetMonitorBot:
             tags = [x for x in (ev.posture, ev.emotion, ev.activity) if x]
             detail = f"（{' / '.join(html.escape(x) for x in tags)}）" if tags else ""
             prefix = "🚨 " if ev.is_anomaly else "• "
-            lines.append(f"{prefix}{t_str} <b>{html.escape(ev.pet_type)}</b>{detail}")
+            norm_name = self._normalize_pet_display(ev.pet_type)
+            lines.append(f"{prefix}{t_str} <b>{html.escape(norm_name)}</b>{detail}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -972,7 +988,7 @@ class LitePetMonitorBot:
             f"• Gemini 行為判讀：{ai_desc}\n"
             f"• 每日定時日報：{c.daily_report_time or '關閉'}\n"
             f"• 授權 iPhone / 群組數：<b>{len(c.allowed_chat_ids)}</b>\n\n"
-            "💡 更改鎖定狗狗名稱：<code>/setpets 名字1:白色狗狗,名字2:黃色狗狗</code>"
+            "💡 更改鎖定狗狗名稱：<code>/setpets Natasha:白色毛色的狗狗,Wanda:黃色或米黃色毛色的狗狗</code>"
         )
         kb = InlineKeyboardMarkup(
             [
@@ -1335,18 +1351,16 @@ class LitePetMonitorBot:
             for name, desc in self.cfg.pet_profiles.items():
                 lines.append(f"• <b>{html.escape(name)}</b>：{html.escape(desc)}")
             lines.append(
-                "\n修改範例：<code>/setpets 奶茶:白色毛色的狗,布丁:黃色毛色的狗</code>\n"
+                "\n修改範例：<code>/setpets Natasha:白色毛色的狗狗,Wanda:黃色或米黃色毛色的狗狗</code>\n"
                 "重設預設：<code>/setpets reset</code>"
             )
             await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
             return
 
         if raw_arg.lower() == "reset":
-            self.store.set_pet_profiles(
-                {"白狗": "白色毛色的狗狗", "黃狗": "黃色或米黃色毛色的狗狗"}
-            )
+            self.store.set_pet_profiles(dict(DEFAULT_PET_PROFILES))
             self.presence.sync_profiles(list(self.cfg.pet_profiles.keys()))
-            await update.message.reply_text("✅ 已重設鎖定目標為：<b>白狗</b>、<b>黃狗</b>。", parse_mode=ParseMode.HTML)
+            await update.message.reply_text("✅ 已重設鎖定目標為：<b>Natasha</b>、<b>Wanda</b>。", parse_mode=ParseMode.HTML)
             return
 
         parsed: dict[str, str] = {}
@@ -1358,7 +1372,7 @@ class LitePetMonitorBot:
             if sep not in item:
                 await update.message.reply_text(
                     "❌ 格式錯誤，請用 <code>名稱:特徵</code> 並以逗號分隔，例如：\n"
-                    "<code>/setpets 小白:白色狗狗,小黃:黃色狗狗</code>",
+                    "<code>/setpets Natasha:白色毛色的狗狗,Wanda:黃色或米黃色毛色的狗狗</code>",
                     parse_mode=ParseMode.HTML,
                 )
                 return
@@ -1634,7 +1648,8 @@ class LitePetMonitorBot:
             self._muted_until = time.time() + mins * 60
             await q.answer(f"已靜音 {mins} 分鐘", show_alert=True)
         elif data == "pet:status_now":
-            await q.answer("正在查看白狗／黃狗即時狀態...")
+            names_lbl = "／".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "寵物"
+            await q.answer(f"正在查看 {names_lbl} 即時狀態...")
             asyncio.create_task(self._send_live_pet_status(cid))
         elif data == "ptz_menu":
             await q.answer()
@@ -1835,11 +1850,11 @@ class LitePetMonitorBot:
         await app.bot.set_my_commands(
             [
                 BotCommand("start", "🐾 顯示底部 ICON 快捷選單"),
-                BotCommand("where", "🐾 立即查白狗/黃狗在鏡現況"),
-                BotCommand("find", "🔍 鏡頭左右掃描找狗狗"),
+                BotCommand("where", "🐾 立即查 Natasha/Wanda 在鏡現況"),
+                BotCommand("find", "🔍 鏡頭左右掃描找 Natasha/Wanda"),
                 BotCommand("snap", "📸 立即查看即時畫面"),
                 BotCommand("clip", "🎬 觀看或錄製短片"),
-                BotCommand("today", "🐶 查看今日白狗/黃狗統計"),
+                BotCommand("today", "🐶 查看今日 Natasha/Wanda 統計"),
                 BotCommand("settings", "⚙️ 開啟設定中心"),
                 BotCommand("ptz", "🕹️ 旋轉 Tapo 雲台鏡頭"),
                 BotCommand("setpets", "🏷️ 更改鎖定辨識的狗狗名稱"),

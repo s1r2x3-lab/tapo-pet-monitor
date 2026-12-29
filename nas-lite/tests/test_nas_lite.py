@@ -92,29 +92,39 @@ class TestNasLite(unittest.TestCase):
             self.assertIn("p%40ss%2Fword", base.rtsp_url("stream1"))
 
             store = LiteConfigStore(base)
-            self.assertIn("白狗", store.config.pet_profiles)
-            self.assertIn("黃狗", store.config.pet_profiles)
-            store.set_pet_profiles({"小白": "白色狗狗", "小黃": "黃色狗狗"})
+            self.assertIn("Natasha", store.config.pet_profiles)
+            self.assertIn("Wanda", store.config.pet_profiles)
+
+            # 驗證舊設定檔內的「白狗／黃狗」會自動升級為 Natasha／Wanda
+            store.set_pet_profiles({"白狗": "白色毛色的狗狗", "黃狗": "黃色或米黃色毛色的狗狗"})
+            migrated_store = LiteConfigStore(base)
+            self.assertIn("Natasha", migrated_store.config.pet_profiles)
+            self.assertIn("Wanda", migrated_store.config.pet_profiles)
+            self.assertNotIn("白狗", migrated_store.config.pet_profiles)
+            self.assertNotIn("黃狗", migrated_store.config.pet_profiles)
+
+            store.set_pet_profiles({"Natasha": "白色狗狗", "Wanda": "黃色狗狗"})
             self.assertTrue(store.add_member(2002))
             store.upsert_zone(ZoneRect("sofa", "沙發區", 0.2, 0.2, 0.8, 0.6))
             store.toggle_watch_zone("sofa")
 
             reloaded = LiteConfigStore(base)
             self.assertEqual(reloaded.config.allowed_chat_ids, {1001, 2002})
-            self.assertEqual(reloaded.config.pet_profiles, {"小白": "白色狗狗", "小黃": "黃色狗狗"})
+            self.assertEqual(reloaded.config.pet_profiles, {"Natasha": "白色狗狗", "Wanda": "黃色狗狗"})
             self.assertIn("sofa", reloaded.config.zones)
             self.assertEqual(reloaded.config.watch_zones, {"sofa"})
 
             parsed = LiteGeminiAnalyzer.parse_response(
-                '{"has_pet": true, "matched_pets": ["白狗", "黃狗"], "pet_type": "白狗、黃狗", '
+                '{"has_pet": true, "matched_pets": ["natasha", "WANDA"], "pet_type": "Natasha、Wanda", '
                 '"posture": "奔跑打鬧", "emotion": "焦慮", "activity": "互相追逐咬沙發", '
-                '"is_anomaly": true, "anomaly_reason": "疑似咬沙發邊角", "summary": "白狗和黃狗正在客廳追逐並啃咬沙發"}'
+                '"is_anomaly": true, "anomaly_reason": "疑似咬沙發邊角", "summary": "Natasha和Wanda正在客廳追逐並啃咬沙發"}',
+                allowed_pets={"Natasha", "Wanda"},
             )
             self.assertIsNotNone(parsed)
             assert parsed is not None
             self.assertTrue(parsed.has_pet)
-            self.assertEqual(parsed.matched_pets, ["白狗", "黃狗"])
-            self.assertEqual(parsed.pet_type, "白狗、黃狗")
+            self.assertEqual(parsed.matched_pets, ["Natasha", "Wanda"])
+            self.assertEqual(parsed.pet_type, "Natasha、Wanda")
             self.assertEqual(parsed.posture, "奔跑打鬧")
             self.assertEqual(parsed.emotion, "焦慮")
             self.assertTrue(parsed.is_anomaly)

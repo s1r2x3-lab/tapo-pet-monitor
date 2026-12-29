@@ -439,7 +439,8 @@ class LiteGeminiAnalyzer:
                 "\n\n【鎖定辨識目標（僅針對以下寵物辨識並回報名稱）】\n"
                 f"{target_lines}\n"
                 "請根據毛色與外觀精準辨識是哪一隻（或兩隻都在畫面中），"
-                "matched_pets 只能填寫上述清單中的名稱；若兩隻都出現，請同時列出並分別描述牠們的動作。"
+                "matched_pets 與 pet_type 必須直接使用上述清單中的名稱（不要用「白狗／黃狗」代稱），"
+                "summary 描述中也請直接稱呼牠們的名字；若兩隻都出現，請同時列出並分別描述牠們的動作。"
             )
         if zone_hint:
             prompt += f"\n補充線索：偵測到變動的區域為「{zone_hint}」。"
@@ -550,8 +551,10 @@ class LiteGeminiAnalyzer:
     def _match_allowed_pet(name: str, allowed_pets: set[str]) -> str | None:
         if name in allowed_pets:
             return name
+        low = name.lower()
         for target in sorted(allowed_pets, key=len, reverse=True):
-            if target and (target in name or name in target):
+            t_low = target.lower()
+            if t_low and (t_low in low or low in t_low):
                 return target
         return None
 
