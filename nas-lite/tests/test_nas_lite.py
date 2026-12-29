@@ -284,6 +284,24 @@ class TestNasLite(unittest.TestCase):
         )
         self.assertTrue(ok_pure)
 
+        # 6. 模糊/多隻名稱解析（例如「白色的白狗」或 matched_pets 為空但 pet_type 為「白狗、黃狗」）
+        fuzzy_multi = LiteGeminiAnalyzer.parse_response(
+            '{"has_pet": true, "has_person": false, "matched_pets": [], "pet_type": "白狗、黃狗"}',
+            allowed_pets=set(profiles.keys()),
+        )
+        self.assertIsNotNone(fuzzy_multi)
+        assert fuzzy_multi is not None
+        self.assertTrue(fuzzy_multi.has_pet)
+        self.assertEqual(fuzzy_multi.matched_pets, ["白狗", "黃狗"])
+
+        fuzzy_desc = LiteGeminiAnalyzer.parse_response(
+            '{"has_pet": true, "has_person": false, "matched_pets": ["白色的白狗"]}',
+            allowed_pets=set(profiles.keys()),
+        )
+        self.assertIsNotNone(fuzzy_desc)
+        assert fuzzy_desc is not None
+        self.assertEqual(fuzzy_desc.matched_pets, ["白狗"])
+
 
 if __name__ == "__main__":
     unittest.main()

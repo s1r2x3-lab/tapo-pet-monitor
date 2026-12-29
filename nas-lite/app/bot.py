@@ -41,7 +41,7 @@ from app.media import (
     TapoOnvifPtzClient,
     evaluate_pet_only_filter,
 )
-from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion
+from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion_with_ratio
 from app.storage import LiteEventRecord, LiteEventStorage
 from app.updater import LiteGitHubUpdater
 
@@ -90,9 +90,21 @@ class LitePetMonitorBot:
         self._stream_connected = False
         self._muted_until = 0.0
         self._last_alert_ts = 0.0
+        self._last_check_ts = 0.0
+        self._analyzing = False
         self._recording_lock = asyncio.Lock()
         self._last_daily_sent = ""
         self._missing_key_warned = False
+
+        # 即時監控診斷統計（供 /status 顯示系統是否正常作動與略過原因）
+        self._frames_received = 0
+        self._last_frame_ts = 0.0
+        self._last_motion_ratio = 0.0
+        self._peak_motion_ratio = 0.0
+        self._motion_triggers = 0
+        self._pet_alerts_sent = 0
+        self._skipped_count = 0
+        self._last_event_summary = "尚無動態觸發"
 
     @property
     def cfg(self):
@@ -147,6 +159,9 @@ class LitePetMonitorBot:
                     except (asyncio.IncompleteReadError, asyncio.TimeoutError):
                         break
 
+                    self._frames_received += 1
+                    self._last_frame_ts = time.time()
+
                     if not got_any_frame:
                         got_any_frame = True
                         retry_delay = 5.0
@@ -154,19 +169,27 @@ class LitePetMonitorBot:
                         logger.info("已連上 Tapo 子串流，開始 1-FPS 輕量寵物動態偵測。")
 
                     if prev_frame is not None:
-                        match = evaluate_motion(
+                        match, curr_ratio = evaluate_motion_with_ratio(
                             prev_frame,
                             frame,
                             threshold=self.cfg.motion_threshold,
                             zones=self.cfg.zones,
                             watch_zones=self.cfg.watch_zones,
                         )
+                        self._last_motion_ratio = curr_ratio
+                        self._peak_motion_ratio = max(self._peak_motion_ratio, curr_ratio)
                         if match is not None:
                             now = time.time()
-                            if (now - self._last_alert_ts) >= self.cfg.cooldown_seconds:
-                                self._last_alert_ts = now
+                            if (
+                                not self._analyzing
+                                and (now - self._last_alert_ts) >= self.cfg.cooldown_seconds
+                                and (now - self._last_check_ts) >= 5.0
+                            ):
+                                self._analyzing = True
+                                self._last_check_ts = now
+                                self._motion_triggers += 1
                                 asyncio.create_task(
-                                    self._handle_motion_trigger(
+                                    self._run_motion_trigger(
                                         match.triggered_zones, match.max_ratio
                                     )
                                 )
@@ -203,10 +226,19 @@ class LitePetMonitorBot:
 
             await asyncio.sleep(retry_delay)
 
+    async def _run_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
+        try:
+            await self._handle_motion_trigger(zone_keys, ratio)
+        finally:
+            self._analyzing = False
+
     async def _handle_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
         if self._app is None:
             return
+        now_str = datetime.now(self.tz).strftime("%H:%M:%S")
         if self.cfg.gemini_filter_pets_only and not self.analyzer.enabled:
+            self._skipped_count += 1
+            self._last_event_summary = f"{now_str} 略過：尚未設定 Gemini API Key"
             logger.warning("尚未設定 Gemini API Key，已啟用「只測寵物」模式故略過未驗證動態（避免拍到人）。")
             if not self._missing_key_warned:
                 self._missing_key_warned = True
@@ -226,12 +258,19 @@ class LitePetMonitorBot:
 
         try:
             if self.analyzer.enabled and self.cfg.burst_analysis_enabled:
-                frames = await self.media.capture_burst_frames(count=3, interval_seconds=1.5)
-                image_bytes = frames[len(frames) // 2]
+                try:
+                    frames = await self.media.capture_burst_frames(count=3, interval_seconds=1.5)
+                    image_bytes = frames[len(frames) // 2]
+                except Exception as burst_exc:
+                    logger.warning("3 連拍失敗，改用單張即時截圖：%s", burst_exc)
+                    image_bytes = await self.media.capture_snapshot("stream1")
+                    frames = [image_bytes]
             else:
                 image_bytes = await self.media.capture_snapshot("stream1")
                 frames = [image_bytes]
         except Exception as exc:
+            self._skipped_count += 1
+            self._last_event_summary = f"{now_str} ⚠️ 截圖失敗：{str(exc)[:60]}"
             logger.warning("動態觸發後抓取截圖失敗：%s", exc)
             return
 
@@ -263,7 +302,12 @@ class LitePetMonitorBot:
             pet_profiles=self.cfg.pet_profiles,
         )
         if not accepted:
-            logger.info("已略過本次動態觸發：%s", reject_reason)
+            detail_reason = reject_reason
+            if vision is None and self.analyzer.last_error:
+                detail_reason = f"{reject_reason}（{self.analyzer.last_error}）"
+            self._skipped_count += 1
+            self._last_event_summary = f"{now_str} ⏭️ {detail_reason}"
+            logger.info("已略過本次動態觸發：%s", detail_reason)
             return
 
         if vision is not None:
@@ -276,6 +320,10 @@ class LitePetMonitorBot:
             anomaly_reason = vision.anomaly_reason
 
         now_ts = time.time()
+        self._last_alert_ts = now_ts
+        self._pet_alerts_sent += 1
+        act_note = f"（{activity}）" if activity else ""
+        self._last_event_summary = f"{now_str} ✅ {pet_type}{act_note}"
         event_id = self.storage.add_event(
             timestamp=now_ts,
             pet_type=pet_type,
@@ -982,11 +1030,14 @@ class LitePetMonitorBot:
         await asyncio.sleep(2.0)
         os._exit(42)
 
-    @_authorized_only
-    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message:
-            return
-        stream_str = "🟢 串流連線正常" if self._stream_connected else "🟡 連線中 / 重連中"
+    def _render_status(self) -> tuple[str, InlineKeyboardMarkup]:
+        if self._stream_connected and self._last_frame_ts > 0:
+            age = max(0, int(time.time() - self._last_frame_ts))
+            stream_str = f"🟢 正常作動中（已掃描 {self._frames_received:,} 幀，{age} 秒前更新）"
+        elif self._stream_connected:
+            stream_str = "🟢 串流連線正常"
+        else:
+            stream_str = "🟡 連線中 / 重連中"
         ai_str = f"🟢 已啟用 ({self.settings.gemini_model})" if self.analyzer.enabled else "⚪ 未啟用"
         pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "全部寵物"
         person_str = (
@@ -994,9 +1045,16 @@ class LitePetMonitorBot:
             if self.cfg.ignore_when_person_present
             else "🟡 僅濾純人影／人走過"
         )
+        motion_str = (
+            f"<b>{self._last_motion_ratio * 100:.1f}%</b>"
+            f"（最高 {self._peak_motion_ratio * 100:.1f}% ／ 門檻 {self.cfg.motion_threshold * 100:.1f}%）"
+        )
         lines = [
             "🩺 <b>QNAP TS-131P 本機直跑系統狀態</b>",
             f"• Tapo 串流監控：{stream_str}",
+            f"• 即時畫面變動：{motion_str}",
+            f"• 本次啟動統計：觸發 <b>{self._motion_triggers}</b> 次 ｜ ✅ 推播 <b>{self._pet_alerts_sent}</b> 次 ｜ ⏭️ 略過 <b>{self._skipped_count}</b> 次",
+            f"• 最近一次判讀：{html.escape(self._last_event_summary)}",
             f"• Tapo 位址：<code>{html.escape(self.settings.tapo_ip)}</code>",
             f"• Gemini 行為判讀：{ai_str}",
             f"• 鎖定辨識目標：<b>{html.escape(pets_str)}</b>",
@@ -1005,7 +1063,84 @@ class LitePetMonitorBot:
             f"• 錄影保留天數：{self.settings.retention_days} 天",
             f"• 每日定時日報：{self.cfg.daily_report_time or '關閉'}",
         ]
-        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🔍 立即測試一次 AI 寵物偵測", callback_data="diag:test_ai")],
+                [
+                    InlineKeyboardButton("🔄 重新整理狀態", callback_data="diag:refresh"),
+                    InlineKeyboardButton("⚙️ 設定中心", callback_data="cfg:main"),
+                ],
+            ]
+        )
+        return "\n".join(lines), kb
+
+    async def _run_live_ai_test(self, chat_id: int) -> None:
+        if self._app is None:
+            return
+        try:
+            img = await self.media.capture_snapshot("stream1")
+        except Exception as exc:
+            await self._app.bot.send_message(
+                chat_id=chat_id,
+                text=f"❌ <b>即時測試失敗（無法擷取 Tapo 畫面）</b>\n原因：<code>{html.escape(str(exc))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        vision = None
+        if self.analyzer.enabled:
+            vision = await self.analyzer.analyze(
+                [img],
+                zone_hint="手動即時測試",
+                pet_profiles=self.cfg.pet_profiles,
+            )
+
+        accepted, reject_reason = evaluate_pet_only_filter(
+            vision,
+            analyzer_enabled=self.analyzer.enabled,
+            filter_pets_only=self.cfg.gemini_filter_pets_only,
+            ignore_when_person_present=self.cfg.ignore_when_person_present,
+            pet_profiles=self.cfg.pet_profiles,
+        )
+
+        lines = ["🔍 <b>即時寵物偵測測試結果</b>"]
+        if not self.analyzer.enabled:
+            lines.append("• Gemini AI：⚪ 未啟用（請先輸入 <code>/setkey</code>）")
+        elif vision is None:
+            err = self.analyzer.last_error or "未知錯誤"
+            lines.append(f"• Gemini AI：❌ 呼叫失敗（<code>{html.escape(err)}</code>）")
+        else:
+            lines.append(
+                f"• 偵測到目標寵物：<b>{'是（' + html.escape(vision.pet_type) + '）' if vision.has_pet else '否'}</b>"
+            )
+            lines.append(f"• 偵測到人類入鏡：<b>{'是' if vision.has_person else '否'}</b>")
+            if vision.activity or vision.summary:
+                desc = " — ".join(p for p in [vision.activity, vision.summary] if p)
+                lines.append(f"• AI 判讀：{html.escape(desc)}")
+
+        if accepted:
+            lines.append("• 過濾判定：✅ <b>符合條件，若動態達標會正常推播並錄影</b>")
+        else:
+            detail = reject_reason
+            if vision is None and self.analyzer.last_error:
+                detail = f"{reject_reason}（{self.analyzer.last_error}）"
+            lines.append(f"• 過濾判定：⏭️ <b>會被略過</b>（{html.escape(detail)}）")
+
+        buf = io.BytesIO(img)
+        buf.name = "diag_test.jpg"
+        await self._app.bot.send_photo(
+            chat_id=chat_id,
+            photo=buf,
+            caption="\n".join(lines),
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
+    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        text, kb = self._render_status()
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     @_authorized_only
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1169,6 +1304,16 @@ class LitePetMonitorBot:
             await q.answer("已更新區域設定")
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "diag:refresh":
+            await q.answer("已重新整理即時狀態")
+            t, kb = self._render_status()
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+        elif data == "diag:test_ai":
+            await q.answer("正在截圖並呼叫 Gemini AI 測試...")
+            asyncio.create_task(self._run_live_ai_test(cid))
         elif data == "upd:check":
             await q.answer("檢查 GitHub 更新中...")
             await self._send_update_check(cid, edit_msg=q.message)

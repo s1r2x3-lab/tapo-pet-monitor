@@ -374,6 +374,7 @@ class LiteGeminiAnalyzer:
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
         self.api_key = api_key.strip()
         self.model = model.strip() or "gemini-2.5-flash"
+        self.last_error: str = ""
 
     @property
     def enabled(self) -> bool:
@@ -386,11 +387,13 @@ class LiteGeminiAnalyzer:
         pet_profiles: dict[str, str] | None = None,
     ) -> VisionAnalysis | None:
         if not self.enabled:
+            self.last_error = "尚未設定 Gemini API Key"
             return None
         import httpx
 
         frame_list = [images] if isinstance(images, (bytes, bytearray)) else list(images)
         if not frame_list:
+            self.last_error = "無可用影像畫面"
             return None
 
         prompt = PET_VISION_PROMPT
@@ -432,16 +435,41 @@ class LiteGeminiAnalyzer:
         }
 
         url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
+        self.last_error = ""
         try:
             async with httpx.AsyncClient(timeout=22.0) as client:
                 resp = await client.post(url, params={"key": self.api_key}, json=payload)
                 resp.raise_for_status()
                 text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                 allowed = set(pet_profiles.keys()) if pet_profiles else None
-                return self.parse_response(text, allowed_pets=allowed)
-        except Exception as exc:
-            logger.warning("Gemini 分析失敗（若已開啟只測寵物模式將略過此動態，避免誤報人影）：%s", exc)
+                parsed = self.parse_response(text, allowed_pets=allowed)
+                if parsed is None:
+                    self.last_error = "Gemini 回傳格式無法解析"
+                return parsed
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            detail = ""
+            try:
+                err_obj = exc.response.json().get("error", {})
+                detail = str(err_obj.get("message", "")).strip()
+            except Exception:
+                pass
+            self.last_error = f"Gemini HTTP {code}" + (f"（{detail[:80]}）" if detail else "")
+            logger.warning("Gemini 分析失敗（%s）", self.last_error)
             return None
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}"
+            logger.warning("Gemini 分析失敗（若已開啟只測寵物模式將略過此動態，避免誤報人影）：%s", self.last_error)
+            return None
+
+    @staticmethod
+    def _match_allowed_pet(name: str, allowed_pets: set[str]) -> str | None:
+        if name in allowed_pets:
+            return name
+        for target in sorted(allowed_pets, key=len, reverse=True):
+            if target and (target in name or name in target):
+                return target
+        return None
 
     @staticmethod
     def parse_response(
@@ -466,8 +494,11 @@ class LiteGeminiAnalyzer:
                 name = str(item).strip()
                 if not name or name.lower() in HUMAN_LABEL_KEYWORDS:
                     continue
-                if allowed_pets is not None and name not in allowed_pets:
-                    continue
+                if allowed_pets is not None:
+                    mapped = LiteGeminiAnalyzer._match_allowed_pet(name, allowed_pets)
+                    if mapped is None:
+                        continue
+                    name = mapped
                 if name not in matched_pets:
                     matched_pets.append(name)
 
@@ -481,10 +512,16 @@ class LiteGeminiAnalyzer:
             pet_type = "無"
 
         if allowed_pets is not None:
+            if not matched_pets and has_pet and pet_type:
+                for piece in pet_type.replace("，", ",").replace("、", ",").split(","):
+                    part = piece.strip()
+                    if not part or part.lower() in HUMAN_LABEL_KEYWORDS:
+                        continue
+                    mapped = LiteGeminiAnalyzer._match_allowed_pet(part, allowed_pets)
+                    if mapped and mapped not in matched_pets:
+                        matched_pets.append(mapped)
             if matched_pets:
                 pet_type = "、".join(matched_pets)
-            elif pet_type in allowed_pets and has_pet:
-                matched_pets = [pet_type]
             else:
                 has_pet = False
                 pet_type = "無"

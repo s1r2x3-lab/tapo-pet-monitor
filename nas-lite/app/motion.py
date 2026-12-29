@@ -60,15 +60,15 @@ def compute_region_motion_ratio(
     return changed / total
 
 
-def evaluate_motion(
+def evaluate_motion_with_ratio(
     prev_frame: bytes,
     curr_frame: bytes,
     *,
     threshold: float,
     zones: dict[str, ZoneRect],
     watch_zones: set[str],
-) -> MotionMatch | None:
-    """判斷目前畫面是否在目標區域（或全畫面）達到動態觸發門檻。"""
+) -> tuple[MotionMatch | None, float]:
+    """判斷動態是否達標，並同時回傳當幀最大像素變動比（供系統診斷顯示）。"""
     if watch_zones:
         hit_zones: list[str] = []
         max_ratio = 0.0
@@ -84,17 +84,17 @@ def evaluate_motion(
                 x2=zr.x2,
                 y2=zr.y2,
             )
+            max_ratio = max(max_ratio, ratio)
             if ratio >= threshold:
                 hit_zones.append(key)
-                max_ratio = max(max_ratio, ratio)
         if hit_zones:
-            return MotionMatch(triggered_zones=hit_zones, max_ratio=max_ratio)
-        return None
+            return MotionMatch(triggered_zones=hit_zones, max_ratio=max_ratio), max_ratio
+        return None, max_ratio
 
     # 全畫面模式：先看整體是否變動，若達標再順便標註有變動的子區域
     full_ratio = compute_region_motion_ratio(prev_frame, curr_frame)
     if full_ratio < threshold:
-        return None
+        return None, full_ratio
 
     active_zones: list[str] = []
     for key, zr in zones.items():
@@ -109,4 +109,23 @@ def evaluate_motion(
         if r >= threshold:
             active_zones.append(key)
 
-    return MotionMatch(triggered_zones=sorted(active_zones), max_ratio=full_ratio)
+    return MotionMatch(triggered_zones=sorted(active_zones), max_ratio=full_ratio), full_ratio
+
+
+def evaluate_motion(
+    prev_frame: bytes,
+    curr_frame: bytes,
+    *,
+    threshold: float,
+    zones: dict[str, ZoneRect],
+    watch_zones: set[str],
+) -> MotionMatch | None:
+    """判斷目前畫面是否在目標區域（或全畫面）達到動態觸發門檻。"""
+    match, _ = evaluate_motion_with_ratio(
+        prev_frame,
+        curr_frame,
+        threshold=threshold,
+        zones=zones,
+        watch_zones=watch_zones,
+    )
+    return match
