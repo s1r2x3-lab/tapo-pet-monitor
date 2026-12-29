@@ -147,6 +147,9 @@ class LiteRuntimeConfig:
     gemini_filter_pets_only: bool = True
     ignore_when_person_present: bool = True
     burst_analysis_enabled: bool = True
+    checkin_interval_minutes: int = 30
+    out_of_view_alert_minutes: int = 60
+    checkin_send_periodic_photo: bool = False
     daily_report_time: str = "21:00"
     pet_profiles: dict[str, str] = field(default_factory=dict)
     zones: dict[str, ZoneRect] = field(default_factory=dict)
@@ -163,6 +166,9 @@ class LiteRuntimeConfig:
             "gemini_filter_pets_only": self.gemini_filter_pets_only,
             "ignore_when_person_present": self.ignore_when_person_present,
             "burst_analysis_enabled": self.burst_analysis_enabled,
+            "checkin_interval_minutes": self.checkin_interval_minutes,
+            "out_of_view_alert_minutes": self.out_of_view_alert_minutes,
+            "checkin_send_periodic_photo": self.checkin_send_periodic_photo,
             "daily_report_time": self.daily_report_time,
             "pet_profiles": dict(self.pet_profiles),
             "zones": {k: v.to_dict() for k, v in self.zones.items()},
@@ -186,6 +192,11 @@ class LiteConfigStore:
             ),
             ignore_when_person_present=_parse_bool(
                 os.getenv("IGNORE_WHEN_PERSON_PRESENT", "true"), True
+            ),
+            checkin_interval_minutes=int(os.getenv("CHECKIN_INTERVAL_MINUTES", "30")),
+            out_of_view_alert_minutes=int(os.getenv("OUT_OF_VIEW_ALERT_MINUTES", "60")),
+            checkin_send_periodic_photo=_parse_bool(
+                os.getenv("CHECKIN_SEND_PERIODIC_PHOTO", "false"), False
             ),
             daily_report_time=os.getenv("DAILY_REPORT_TIME", "21:00").strip(),
             pet_profiles={
@@ -229,6 +240,12 @@ class LiteConfigStore:
             self.config.ignore_when_person_present = bool(raw["ignore_when_person_present"])
         if "burst_analysis_enabled" in raw:
             self.config.burst_analysis_enabled = bool(raw["burst_analysis_enabled"])
+        if "checkin_interval_minutes" in raw:
+            self.config.checkin_interval_minutes = max(0, min(720, int(raw["checkin_interval_minutes"])))
+        if "out_of_view_alert_minutes" in raw:
+            self.config.out_of_view_alert_minutes = max(0, min(1440, int(raw["out_of_view_alert_minutes"])))
+        if "checkin_send_periodic_photo" in raw:
+            self.config.checkin_send_periodic_photo = bool(raw["checkin_send_periodic_photo"])
         if "daily_report_time" in raw:
             self.config.daily_report_time = str(raw["daily_report_time"]).strip()
         if "pet_profiles" in raw and isinstance(raw["pet_profiles"], dict):

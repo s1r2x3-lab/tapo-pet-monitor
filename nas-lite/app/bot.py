@@ -42,6 +42,7 @@ from app.media import (
     evaluate_pet_only_filter,
 )
 from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion_with_ratio
+from app.presence import PetPresenceTracker
 from app.storage import LiteEventRecord, LiteEventStorage
 from app.updater import LiteGitHubUpdater
 
@@ -83,16 +84,24 @@ class LitePetMonitorBot:
             token=settings.github_token,
             state_file=Path(settings.data_dir) / "update_state.json",
         )
+        self.presence = PetPresenceTracker(
+            list(self.store.config.pet_profiles.keys()),
+            started_ts=time.time(),
+        )
+        self._seed_presence_from_today()
 
         self._app: Application | None = None
         self._monitor_task: asyncio.Task[None] | None = None
         self._daily_task: asyncio.Task[None] | None = None
+        self._checkin_task: asyncio.Task[None] | None = None
         self._stream_connected = False
         self._muted_until = 0.0
         self._last_alert_ts = 0.0
         self._last_check_ts = 0.0
+        self._last_checkin_ts = time.time()
         self._analyzing = False
         self._recording_lock = asyncio.Lock()
+        self._ptz_scan_lock = asyncio.Lock()
         self._last_daily_sent = ""
         self._missing_key_warned = False
 
@@ -105,6 +114,21 @@ class LitePetMonitorBot:
         self._pet_alerts_sent = 0
         self._skipped_count = 0
         self._last_event_summary = "尚無動態觸發"
+
+    def _seed_presence_from_today(self) -> None:
+        try:
+            for ev in self.storage.get_today_events():
+                for part in [p.strip() for p in ev.pet_type.split("、") if p.strip()]:
+                    self.presence.seed_last_seen(
+                        part,
+                        timestamp=ev.timestamp,
+                        posture=ev.posture,
+                        emotion=ev.emotion,
+                        activity=ev.activity,
+                        summary=ev.summary,
+                    )
+        except Exception:
+            pass
 
     @property
     def cfg(self):
@@ -324,6 +348,17 @@ class LitePetMonitorBot:
         self._pet_alerts_sent += 1
         act_note = f"（{activity}）" if activity else ""
         self._last_event_summary = f"{now_str} ✅ {pet_type}{act_note}"
+        if vision is not None and vision.matched_pets:
+            self.presence.record_observation(
+                matched_pets=vision.matched_pets,
+                now_ts=now_ts,
+                mark_missing_out_of_view=False,
+                posture=posture,
+                emotion=emotion,
+                activity=activity,
+                summary=summary,
+                location_hint=zone_hint or "鏡頭畫面",
+            )
         event_id = self.storage.add_event(
             timestamp=now_ts,
             pet_type=pet_type,
@@ -375,11 +410,11 @@ class LitePetMonitorBot:
             [
                 [
                     InlineKeyboardButton("🎬 立即錄短片", callback_data="rec_now"),
-                    InlineKeyboardButton("📸 即時畫面", callback_data="snap"),
+                    InlineKeyboardButton("🐾 寵物現況", callback_data="pet:status_now"),
                 ],
                 [
+                    InlineKeyboardButton("🔍 掃描找狗狗", callback_data="ptz:scan_pets"),
                     InlineKeyboardButton("🔕 靜音 30 分鐘", callback_data="mute:30"),
-                    InlineKeyboardButton("⚙️ 設定", callback_data="cfg:main"),
                 ],
             ]
         )
@@ -474,11 +509,375 @@ class LitePetMonitorBot:
             except Exception:
                 logger.exception("每日日報排程異常")
 
+    # ------------------------------------------------------------------
+    # 定時在鏡巡檢、離鏡提醒、即時現況查詢與 PTZ 左右掃描找狗狗
+    # ------------------------------------------------------------------
+
+    async def _checkin_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(60)
+                interval_min = self.cfg.checkin_interval_minutes
+                if interval_min <= 0 or not self._app:
+                    continue
+                if not self.analyzer.enabled or not self._stream_connected:
+                    continue
+                if self._analyzing or self._ptz_scan_lock.locked():
+                    continue
+                now = time.time()
+                if (now - self._last_checkin_ts) < interval_min * 60:
+                    continue
+                self._last_checkin_ts = now
+                await self._perform_periodic_checkin()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("定時在鏡巡檢排程異常")
+
+    async def _perform_periodic_checkin(self) -> None:
+        if self._app is None or not self.analyzer.enabled:
+            return
+        try:
+            img = await self.media.capture_snapshot("stream1")
+        except Exception as exc:
+            logger.warning("定時巡檢截圖失敗：%s", exc)
+            return
+
+        vision = await self.analyzer.analyze(
+            [img],
+            zone_hint="定時在鏡巡檢（即使寵物靜止睡覺也請回報）",
+            pet_profiles=self.cfg.pet_profiles,
+        )
+        if vision is None:
+            return
+
+        # 嚴格防拍人保護：有人入鏡時不發照片也不追蹤人類
+        if self.cfg.ignore_when_person_present and vision.has_person:
+            logger.info("定時巡檢偵測到人類入鏡，依防拍人設定略過回報。")
+            return
+
+        now_ts = time.time()
+        self.presence.record_observation(
+            matched_pets=vision.matched_pets if vision.has_pet else [],
+            now_ts=now_ts,
+            mark_missing_out_of_view=True,
+            posture=vision.posture,
+            emotion=vision.emotion,
+            activity=vision.activity,
+            summary=vision.summary,
+            location_hint="正前方",
+        )
+
+        # 若定時巡檢發現異常（例如咬家具／不適），立即警示（不受靜音限制）
+        if vision.has_pet and vision.is_anomaly:
+            caption = (
+                f"🚨 <b>【巡檢異常警示】{html.escape(vision.pet_type)}</b>\n"
+                f"• 狀態：{html.escape(vision.posture or '異常')}／{html.escape(vision.emotion or '異常')}\n"
+                f"• 原因：<b>{html.escape(vision.anomaly_reason or vision.summary)}</b>"
+            )
+            for cid in list(self.cfg.allowed_chat_ids):
+                buf = io.BytesIO(img)
+                buf.name = "checkin_anomaly.jpg"
+                try:
+                    await self._app.bot.send_photo(
+                        chat_id=cid, photo=buf, caption=caption, parse_mode=ParseMode.HTML
+                    )
+                except Exception:
+                    pass
+            return
+
+        if self.is_muted():
+            return
+
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🔍 左右掃描找狗狗", callback_data="ptz:scan_pets"),
+                    InlineKeyboardButton("🕹️ 手動轉鏡頭", callback_data="ptz_menu"),
+                ],
+                [
+                    InlineKeyboardButton("🐾 再看一次現況", callback_data="pet:status_now"),
+                    InlineKeyboardButton("⚙️ 設定巡檢", callback_data="cfg:main"),
+                ],
+            ]
+        )
+
+        # 1. 檢查是否有寵物離鏡超過門檻時間
+        oov_alerts = self.presence.find_out_of_view_alerts(
+            now_ts=now_ts,
+            threshold_minutes=self.cfg.out_of_view_alert_minutes,
+        )
+        if oov_alerts:
+            missing_names = "、".join(p.name for p, _ in oov_alerts)
+            max_mins = max(m for _, m in oov_alerts)
+            self.presence.mark_alerted([p.name for p, _ in oov_alerts])
+            presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
+            caption = (
+                f"👀 <b>【離鏡提醒】超過 {max_mins} 分鐘未在鏡頭內看到【{html.escape(missing_names)}】</b>\n\n"
+                f"{presence_html}\n\n"
+                "💡 可點下方「🔍 左右掃描找狗狗」讓鏡頭左右找看看！"
+            )
+            for cid in list(self.cfg.allowed_chat_ids):
+                buf = io.BytesIO(img)
+                buf.name = "checkin_oov.jpg"
+                try:
+                    await self._app.bot.send_photo(
+                        chat_id=cid,
+                        photo=buf,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                    )
+                except Exception:
+                    logger.exception("傳送離鏡提醒失敗")
+            return
+
+        # 2. 若使用者開啟「定時平安報」，主動回傳目前在鏡狀態照片
+        if self.cfg.checkin_send_periodic_photo:
+            t_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M")
+            presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
+            extra = (
+                f"\n🤖 AI 觀察：{html.escape(vision.summary)}"
+                if vision.has_pet and vision.summary
+                else ""
+            )
+            caption = (
+                f"📋 <b>定時在鏡平安巡檢（{t_str}）</b>\n\n"
+                f"{presence_html}{extra}"
+            )
+            for cid in list(self.cfg.allowed_chat_ids):
+                buf = io.BytesIO(img)
+                buf.name = "checkin_report.jpg"
+                try:
+                    await self._app.bot.send_photo(
+                        chat_id=cid,
+                        photo=buf,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                    )
+                except Exception:
+                    logger.exception("傳送定時平安報失敗")
+
+    async def _send_live_pet_status(self, chat_id: int) -> None:
+        if self._app is None:
+            return
+        try:
+            img = await self.media.capture_snapshot("stream1")
+        except Exception as exc:
+            await self._app.bot.send_message(
+                chat_id=chat_id,
+                text=f"❌ 無法擷取即時畫面：{exc}",
+            )
+            return
+
+        now_ts = time.time()
+        vision = None
+        if self.analyzer.enabled:
+            vision = await self.analyzer.analyze(
+                [img],
+                zone_hint="主人主動查詢即時在鏡狀態（即使靜止睡覺也請完整辨識）",
+                pet_profiles=self.cfg.pet_profiles,
+            )
+            if vision is not None:
+                self.presence.record_observation(
+                    matched_pets=vision.matched_pets if vision.has_pet else [],
+                    now_ts=now_ts,
+                    mark_missing_out_of_view=True,
+                    posture=vision.posture,
+                    emotion=vision.emotion,
+                    activity=vision.activity,
+                    summary=vision.summary,
+                    location_hint="正前方",
+                )
+
+        t_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M:%S")
+        presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
+        lines = [f"🐾 <b>寵物即時在鏡狀態（{t_str}）</b>", "", presence_html]
+        if vision is None and self.analyzer.enabled:
+            err = self.analyzer.last_error or "未知錯誤"
+            lines.append(f"\n⚠️ AI 辨識暫時失敗：<code>{html.escape(err)}</code>")
+        elif vision is not None:
+            if vision.has_pet and (vision.activity or vision.summary):
+                desc = " — ".join(p for p in [vision.activity, vision.summary] if p)
+                lines.append(f"\n🤖 即時觀察：{html.escape(desc)}")
+            elif not vision.has_pet:
+                lines.append("\n👀 目前正前方鏡頭未看到目標寵物，可點下方「🔍 左右掃描找狗狗」！")
+
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🔍 左右掃描找狗狗", callback_data="ptz:scan_pets"),
+                    InlineKeyboardButton("🕹️ 手動轉鏡頭", callback_data="ptz_menu"),
+                ],
+                [
+                    InlineKeyboardButton("🎬 立即錄短片", callback_data="rec_now"),
+                    InlineKeyboardButton("🔄 再看一次", callback_data="pet:status_now"),
+                ],
+            ]
+        )
+        buf = io.BytesIO(img)
+        buf.name = "pet_where.jpg"
+        await self._app.bot.send_photo(
+            chat_id=chat_id,
+            photo=buf,
+            caption="\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+
+    async def _run_ptz_find_pets(self, chat_id: int) -> None:
+        if self._app is None:
+            return
+        if self._ptz_scan_lock.locked():
+            await self._app.bot.send_message(chat_id=chat_id, text="⏳ 正在掃描鏡頭中，請稍候...")
+            return
+
+        async with self._ptz_scan_lock:
+            status_msg = await self._app.bot.send_message(
+                chat_id=chat_id,
+                text="🔍 <b>正在啟動鏡頭找狗狗...</b>\n將依序查看：正前方 → 左側 → 右側，完成後自動轉回原位（只找寵物、不拍人）。",
+                parse_mode=ParseMode.HTML,
+            )
+
+            target_pets = set(self.cfg.pet_profiles.keys())
+            found_photos: list[tuple[str, bytes, Any]] = []
+            found_names: set[str] = set()
+            panned_left = False
+            panned_right = False
+
+            async def _check_angle(angle_label: str) -> bool:
+                try:
+                    img = await self.media.capture_snapshot("stream1")
+                except Exception as exc:
+                    logger.warning("找狗掃描 [%s] 截圖失敗：%s", angle_label, exc)
+                    return False
+                if not self.analyzer.enabled:
+                    return False
+                vision = await self.analyzer.analyze(
+                    [img],
+                    zone_hint=f"主動掃描找狗狗（目前角度：{angle_label}）",
+                    pet_profiles=self.cfg.pet_profiles,
+                )
+                if vision is None:
+                    return False
+                if vision.has_pet and vision.matched_pets:
+                    now_ts = time.time()
+                    self.presence.record_observation(
+                        matched_pets=vision.matched_pets,
+                        now_ts=now_ts,
+                        mark_missing_out_of_view=False,
+                        posture=vision.posture,
+                        emotion=vision.emotion,
+                        activity=vision.activity,
+                        summary=vision.summary,
+                        location_hint=angle_label,
+                    )
+                    found_names.update(vision.matched_pets)
+                    found_photos.append((angle_label, img, vision))
+                    return True
+                return False
+
+            try:
+                # 1. 先看正前方，若所有目標寵物都在正前方就不必轉馬達
+                await _check_angle("正前方")
+                if not target_pets or not target_pets.issubset(found_names):
+                    # 2. 往左轉看左側
+                    if await self.ptz.move_step(-0.6, 0.0, duration=0.85):
+                        panned_left = True
+                        await asyncio.sleep(1.2)
+                        await _check_angle("左側")
+
+                if panned_left and (not target_pets or not target_pets.issubset(found_names)):
+                    # 3. 從左側往右轉越過中間看右側
+                    if await self.ptz.move_step(0.6, 0.0, duration=1.70):
+                        panned_right = True
+                        await asyncio.sleep(1.2)
+                        await _check_angle("右側")
+            finally:
+                # 自動把鏡頭轉回原本正前方位置
+                if panned_right:
+                    await self.ptz.move_step(-0.6, 0.0, duration=0.85)
+                elif panned_left:
+                    await self.ptz.move_step(0.6, 0.0, duration=0.85)
+
+            now_ts = time.time()
+            # 標記本次掃描完全沒看到的目標寵物為離鏡
+            if found_names:
+                self.presence.record_observation(
+                    matched_pets=sorted(found_names),
+                    now_ts=now_ts,
+                    mark_missing_out_of_view=True,
+                )
+            else:
+                self.presence.record_observation(
+                    matched_pets=[],
+                    now_ts=now_ts,
+                    mark_missing_out_of_view=True,
+                )
+
+            presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🕹️ 手動轉鏡頭", callback_data="ptz_menu"),
+                        InlineKeyboardButton("🔍 再掃描一次", callback_data="ptz:scan_pets"),
+                    ]
+                ]
+            )
+
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+
+            if not found_photos:
+                await self._app.bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        "👀 <b>左右環景掃描完成（已回正）</b>\n"
+                        "正前方、左側、右側目前都沒有看到目標寵物，可能躲在家具後方或鏡頭死角。\n\n"
+                        f"{presence_html}"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                return
+
+            for idx, (angle, img, vision) in enumerate(found_photos):
+                tags = [x for x in (vision.posture, vision.emotion, vision.activity) if x]
+                tag_str = "／".join(html.escape(x) for x in tags)
+                lines = [
+                    f"🎯 <b>在【{html.escape(angle)}】找到【{html.escape(vision.pet_type)}】！</b>"
+                ]
+                if tag_str:
+                    lines.append(f"🐶 狀態：{tag_str}")
+                if vision.summary:
+                    lines.append(f"🤖 描述：{html.escape(vision.summary)}")
+                if idx == len(found_photos) - 1:
+                    lines.append("")
+                    lines.append("<b>🐾 最新在鏡總覽（鏡頭已自動回正）：</b>")
+                    lines.append(presence_html)
+                buf = io.BytesIO(img)
+                buf.name = f"find_{idx + 1}.jpg"
+                await self._app.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=buf,
+                    caption="\n".join(lines),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb if idx == len(found_photos) - 1 else None,
+                )
+
     def _format_today(self, events: list[LiteEventRecord], now: datetime | None = None) -> str:
         cur = now.astimezone(self.tz) if now else datetime.now(self.tz)
         date_str = cur.strftime("%Y-%m-%d")
+        presence_html = self.presence.format_html(now_ts=cur.timestamp(), tz=self.tz)
         if not events:
-            return f"📊 <b>今日寵物活動統計（{date_str}）</b>\n\n目前還沒有紀錄。"
+            return (
+                f"📊 <b>今日寵物活動統計（{date_str}）</b>\n\n"
+                f"<b>🐾 目前在鏡現況：</b>\n{presence_html}\n\n"
+                "目前還沒有動態事件紀錄。"
+            )
 
         pet_counts: Counter[str] = Counter()
         emotion_counts: Counter[str] = Counter()
@@ -497,6 +896,9 @@ class LitePetMonitorBot:
             f"📊 <b>今日狗狗活動與狀態統計（{date_str}）</b>",
             f"總計活動：<b>{len(events)}</b> 次"
             + (f"　🚨 異常警示：<b>{len(anomalies)}</b> 次" if anomalies else "　✅ 無異常"),
+            "",
+            "<b>🐾 目前在鏡現況：</b>",
+            presence_html,
             "",
             "<b>🐶 狗狗出現統計：</b>",
         ]
@@ -553,11 +955,15 @@ class LitePetMonitorBot:
         pets_desc = "、".join(
             f"{k}（{v}）" for k, v in c.pet_profiles.items()
         ) if c.pet_profiles else "不限寵物"
+        checkin_desc = f"每 <b>{c.checkin_interval_minutes} 分鐘</b>" if c.checkin_interval_minutes > 0 else "⚪ 關閉"
+        oov_desc = f"超過 <b>{c.out_of_view_alert_minutes} 分鐘</b>提醒" if c.out_of_view_alert_minutes > 0 else "⚪ 關閉"
         text = (
             "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
             "（所有調整皆立即生效並永久保存於 NAS）\n\n"
             f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
             f"• 防拍人保護：{person_desc}\n"
+            f"• 定時在鏡巡檢：{checkin_desc}（平安照片：{'開' if c.checkin_send_periodic_photo else '關'}）\n"
+            f"• 離鏡太久提醒：{oov_desc}\n"
             f"• AI 分析模式：{'🎞️ 3連拍動作判斷' if c.burst_analysis_enabled else '📸 單張快速判斷'}\n"
             f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>（越低越靈敏）\n"
             f"• 防洗版冷卻時間：<b>{c.cooldown_seconds} 秒</b>\n"
@@ -581,20 +987,28 @@ class LitePetMonitorBot:
                     ),
                 ],
                 [
+                    InlineKeyboardButton("⏱️ 巡檢頻率", callback_data="cfg:menu_checkin"),
+                    InlineKeyboardButton("👀 離鏡提醒", callback_data="cfg:menu_oov"),
+                ],
+                [
+                    InlineKeyboardButton(
+                        f"📋 定時平安報：{'開' if c.checkin_send_periodic_photo else '關'}",
+                        callback_data="cfg:toggle_checkin_photo",
+                    ),
                     InlineKeyboardButton(
                         f"🎬 自動錄影：{'開' if c.auto_record_clip else '關'}",
                         callback_data="cfg:toggle_rec",
                     ),
+                ],
+                [
                     InlineKeyboardButton(
                         f"🎞️ 3連拍動作：{'開' if c.burst_analysis_enabled else '關'}",
                         callback_data="cfg:toggle_burst",
                     ),
-                ],
-                [
                     InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
-                    InlineKeyboardButton("🎚️ 靈敏度", callback_data="cfg:menu_sens"),
                 ],
                 [
+                    InlineKeyboardButton("🎚️ 靈敏度", callback_data="cfg:menu_sens"),
                     InlineKeyboardButton("⏱️ 冷卻秒數", callback_data="cfg:menu_cd"),
                     InlineKeyboardButton("🎞️ 短片秒數", callback_data="cfg:menu_len"),
                 ],
@@ -606,10 +1020,14 @@ class LitePetMonitorBot:
         return text, kb
 
     def _main_icon_keyboard(self) -> ReplyKeyboardMarkup:
-        """常駐於 Telegram 底部的 3x3 ICON 圖示選單（免打指令直接點）。"""
+        """常駐於 Telegram 底部的 ICON 快捷選單（免打指令直接點）。"""
         mute_btn = "🔔 恢復通知" if self.is_muted() else "🔕 靜音 30 分"
         return ReplyKeyboardMarkup(
             [
+                [
+                    KeyboardButton("🐾 寵物現況"),
+                    KeyboardButton("🔍 掃描找狗狗"),
+                ],
                 [
                     KeyboardButton("📸 即時畫面"),
                     KeyboardButton("🎬 錄製短片"),
@@ -641,7 +1059,7 @@ class LitePetMonitorBot:
         text = (
             "🐾 <b>Tapo × QNAP TS-131P 寵物監控已就緒</b>\n"
             f"🎯 目前鎖定辨識：<b>{html.escape(pets_str)}</b>\n\n"
-            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能即時看畫面、錄短片、轉鏡頭、調設定與更新！"
+            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能隨時查在鏡現況、掃描找狗狗、看即時畫面、調設定與更新！"
         )
         if update.message:
             await update.message.reply_text(
@@ -651,13 +1069,27 @@ class LitePetMonitorBot:
             )
 
     @_authorized_only
+    async def cmd_where(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_chat:
+            await self._send_live_pet_status(update.effective_chat.id)
+
+    @_authorized_only
+    async def cmd_find(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_chat:
+            asyncio.create_task(self._run_ptz_find_pets(update.effective_chat.id))
+
+    @_authorized_only
     async def handle_icon_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.message.text:
             return
         label = update.message.text.strip()
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
 
-        if label == "📸 即時畫面":
+        if label == "🐾 寵物現況":
+            await self._send_live_pet_status(chat_id)
+        elif label == "🔍 掃描找狗狗":
+            asyncio.create_task(self._run_ptz_find_pets(chat_id))
+        elif label == "📸 即時畫面":
             await self._send_snap(chat_id)
         elif label == "🎬 錄製短片":
             kb = InlineKeyboardMarkup(
@@ -913,6 +1345,7 @@ class LitePetMonitorBot:
             self.store.set_pet_profiles(
                 {"白狗": "白色毛色的狗狗", "黃狗": "黃色或米黃色毛色的狗狗"}
             )
+            self.presence.sync_profiles(list(self.cfg.pet_profiles.keys()))
             await update.message.reply_text("✅ 已重設鎖定目標為：<b>白狗</b>、<b>黃狗</b>。", parse_mode=ParseMode.HTML)
             return
 
@@ -938,6 +1371,7 @@ class LitePetMonitorBot:
             return
 
         self.store.set_pet_profiles(parsed)
+        self.presence.sync_profiles(list(self.cfg.pet_profiles.keys()))
         summary = "、".join(f"<b>{html.escape(k)}</b>（{html.escape(v)}）" for k, v in parsed.items())
         await update.message.reply_text(
             f"✅ 已更新鎖定辨識目標並立即生效：{summary}",
@@ -1031,8 +1465,9 @@ class LitePetMonitorBot:
         os._exit(42)
 
     def _render_status(self) -> tuple[str, InlineKeyboardMarkup]:
+        now_ts = time.time()
         if self._stream_connected and self._last_frame_ts > 0:
-            age = max(0, int(time.time() - self._last_frame_ts))
+            age = max(0, int(now_ts - self._last_frame_ts))
             stream_str = f"🟢 正常作動中（已掃描 {self._frames_received:,} 幀，{age} 秒前更新）"
         elif self._stream_connected:
             stream_str = "🟢 串流連線正常"
@@ -1049,15 +1484,26 @@ class LitePetMonitorBot:
             f"<b>{self._last_motion_ratio * 100:.1f}%</b>"
             f"（最高 {self._peak_motion_ratio * 100:.1f}% ／ 門檻 {self.cfg.motion_threshold * 100:.1f}%）"
         )
+        checkin_str = (
+            f"每 {self.cfg.checkin_interval_minutes} 分鐘（離鏡逾 {self.cfg.out_of_view_alert_minutes} 分提醒）"
+            if self.cfg.checkin_interval_minutes > 0
+            else "⚪ 關閉"
+        )
+        presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
         lines = [
             "🩺 <b>QNAP TS-131P 本機直跑系統狀態</b>",
             f"• Tapo 串流監控：{stream_str}",
             f"• 即時畫面變動：{motion_str}",
             f"• 本次啟動統計：觸發 <b>{self._motion_triggers}</b> 次 ｜ ✅ 推播 <b>{self._pet_alerts_sent}</b> 次 ｜ ⏭️ 略過 <b>{self._skipped_count}</b> 次",
             f"• 最近一次判讀：{html.escape(self._last_event_summary)}",
+            "",
+            "<b>🐾 目前在鏡現況：</b>",
+            presence_html,
+            "",
             f"• Tapo 位址：<code>{html.escape(self.settings.tapo_ip)}</code>",
             f"• Gemini 行為判讀：{ai_str}",
             f"• 鎖定辨識目標：<b>{html.escape(pets_str)}</b>",
+            f"• 定時巡檢／離鏡：{checkin_str}",
             f"• 防拍人保護：{person_str}",
             f"• 錄影儲存目錄：<code>{html.escape(self.settings.clips_dir)}</code>",
             f"• 錄影保留天數：{self.settings.retention_days} 天",
@@ -1065,7 +1511,11 @@ class LitePetMonitorBot:
         ]
         kb = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("🔍 立即測試一次 AI 寵物偵測", callback_data="diag:test_ai")],
+                [
+                    InlineKeyboardButton("🐾 立即查寵物現況", callback_data="pet:status_now"),
+                    InlineKeyboardButton("🔍 左右掃描找狗狗", callback_data="ptz:scan_pets"),
+                ],
+                [InlineKeyboardButton("🧪 立即測試一次 AI 偵測", callback_data="diag:test_ai")],
                 [
                     InlineKeyboardButton("🔄 重新整理狀態", callback_data="diag:refresh"),
                     InlineKeyboardButton("⚙️ 設定中心", callback_data="cfg:main"),
@@ -1183,11 +1633,17 @@ class LitePetMonitorBot:
             mins = int(data.split(":", 1)[1])
             self._muted_until = time.time() + mins * 60
             await q.answer(f"已靜音 {mins} 分鐘", show_alert=True)
+        elif data == "pet:status_now":
+            await q.answer("正在查看白狗／黃狗即時狀態...")
+            asyncio.create_task(self._send_live_pet_status(cid))
         elif data == "ptz_menu":
             await q.answer()
             await self._app.bot.send_message(  # type: ignore[union-attr]
                 chat_id=cid, text="🕹️ <b>Tapo 雲台控制</b>", parse_mode=ParseMode.HTML, reply_markup=self._ptz_kb()
             )
+        elif data == "ptz:scan_pets":
+            await q.answer("正在左右掃描找狗狗...")
+            asyncio.create_task(self._run_ptz_find_pets(cid))
         elif data.startswith("ptz:"):
             _, sx, sy = data.split(":")
             ok = await self.ptz.move_step(float(sx), float(sy))
@@ -1218,6 +1674,58 @@ class LitePetMonitorBot:
                 if self.cfg.ignore_when_person_present
                 else "已切換為僅過濾純人影／人走過"
             )
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_checkin_photo":
+            self.cfg.checkin_send_periodic_photo = not self.cfg.checkin_send_periodic_photo
+            self.store.save()
+            await q.answer(
+                "已開啟定時平安報照片"
+                if self.cfg.checkin_send_periodic_photo
+                else "已改為安靜巡檢（僅離鏡或異常才提醒）"
+            )
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_checkin":
+            await q.answer()
+            opts = [("關閉", "0"), ("15分", "15"), ("30分", "30"), ("60分", "60"), ("120分", "120")]
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_checkin:{v}") for lbl, v in opts[:3]],
+                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_checkin:{v}") for lbl, v in opts[3:]],
+                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                ]
+            )
+            await q.edit_message_text(
+                "⏱️ <b>選擇定時在鏡巡檢頻率</b>\n（即使狗狗靜止睡覺也會定時確認是否在鏡頭內）",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        elif data.startswith("cfg:set_checkin:"):
+            self.cfg.checkin_interval_minutes = int(data.split(":", 2)[2])
+            self.store.save()
+            await q.answer("已更新定時巡檢頻率")
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_oov":
+            await q.answer()
+            opts = [("關閉", "0"), ("30分", "30"), ("60分", "60"), ("90分", "90"), ("120分", "120")]
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_oov:{v}") for lbl, v in opts[:3]],
+                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_oov:{v}") for lbl, v in opts[3:]],
+                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                ]
+            )
+            await q.edit_message_text(
+                "👀 <b>選擇離鏡提醒門檻</b>\n（超過設定時間未出現在鏡頭內即主動提醒你找狗狗）",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        elif data.startswith("cfg:set_oov:"):
+            self.cfg.out_of_view_alert_minutes = int(data.split(":", 2)[2])
+            self.store.save()
+            await q.answer("已更新離鏡提醒時間")
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_burst":
@@ -1327,6 +1835,8 @@ class LitePetMonitorBot:
         await app.bot.set_my_commands(
             [
                 BotCommand("start", "🐾 顯示底部 ICON 快捷選單"),
+                BotCommand("where", "🐾 立即查白狗/黃狗在鏡現況"),
+                BotCommand("find", "🔍 鏡頭左右掃描找狗狗"),
                 BotCommand("snap", "📸 立即查看即時畫面"),
                 BotCommand("clip", "🎬 觀看或錄製短片"),
                 BotCommand("today", "🐶 查看今日白狗/黃狗統計"),
@@ -1345,8 +1855,9 @@ class LitePetMonitorBot:
         )
         self._monitor_task = asyncio.create_task(self._motion_monitor_loop())
         self._daily_task = asyncio.create_task(self._daily_report_loop())
+        self._checkin_task = asyncio.create_task(self._checkin_loop())
 
-        icon_flag = Path(self.settings.data_dir) / ".icon_menu_v1_sent"
+        icon_flag = Path(self.settings.data_dir) / ".icon_menu_v2_sent"
         if not icon_flag.exists():
             icon_flag.parent.mkdir(parents=True, exist_ok=True)
             icon_flag.write_text("ok", encoding="utf-8")
@@ -1354,7 +1865,11 @@ class LitePetMonitorBot:
                 try:
                     await app.bot.send_message(
                         chat_id=cid,
-                        text="🐾 <b>底部 ICON 快捷選單已上線！</b>\n以後不用再打指令，直接點下方圖示按鈕即可操作 👇",
+                        text=(
+                            "🐾 <b>在鏡監控與找狗狗功能已升級！</b>\n"
+                            "底部選單已新增「<b>🐾 寵物現況</b>」與「<b>🔍 掃描找狗狗</b>」，"
+                            "系統也會每 30 分鐘自動巡檢，超過 60 分鐘未看到狗狗會主動提醒你 👇"
+                        ),
                         parse_mode=ParseMode.HTML,
                         reply_markup=self._main_icon_keyboard(),
                     )
@@ -1369,6 +1884,7 @@ class LitePetMonitorBot:
                         chat_id=cid,
                         text=f"🎉 <b>QNAP TS-131P 寵物監控已更新並重啟完成！</b>（版本 <code>{html.escape(just_updated)}</code>）",
                         parse_mode=ParseMode.HTML,
+                        reply_markup=self._main_icon_keyboard(),
                     )
                 except Exception:
                     pass
@@ -1378,6 +1894,8 @@ class LitePetMonitorBot:
             self._monitor_task.cancel()
         if self._daily_task:
             self._daily_task.cancel()
+        if self._checkin_task:
+            self._checkin_task.cancel()
         self.storage.close()
 
     def run(self) -> None:
@@ -1392,6 +1910,8 @@ class LitePetMonitorBot:
         for name, handler in [
             ("start", self.cmd_start),
             ("help", self.cmd_start),
+            ("where", self.cmd_where),
+            ("find", self.cmd_find),
             ("settings", self.cmd_settings),
             ("snap", self.cmd_snap),
             ("clip", self.cmd_clip),

@@ -308,6 +308,55 @@ class TestNasLite(unittest.TestCase):
         self.assertIn("gemini-3.8-flash", legacy_analyzer._candidate_models())
         self.assertIn("gemini-flash-latest", legacy_analyzer._candidate_models())
 
+    def test_pet_presence_tracker_and_out_of_view_alerts(self) -> None:
+        from app.presence import PetPresenceTracker
+
+        t0 = 1_750_000_000.0
+        tracker = PetPresenceTracker(["白狗", "黃狗"], started_ts=t0)
+
+        # 只有白狗出現在鏡頭內，黃狗沒出現
+        tracker.record_observation(
+            matched_pets=["白狗"],
+            now_ts=t0 + 60,
+            mark_missing_out_of_view=True,
+            posture="趴睡",
+            emotion="放鬆",
+            location_hint="正前方",
+        )
+        # 尚未超過 60 分鐘 -> 不提醒
+        self.assertEqual(
+            tracker.find_out_of_view_alerts(now_ts=t0 + 30 * 60, threshold_minutes=60),
+            [],
+        )
+
+        # 超過 65 分鐘 -> 只有黃狗觸發離鏡提醒
+        alerts = tracker.find_out_of_view_alerts(now_ts=t0 + 65 * 60, threshold_minutes=60)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][0].name, "黃狗")
+        self.assertEqual(alerts[0][1], 65)
+
+        # 標記已提醒後不再重複洗版
+        tracker.mark_alerted(["黃狗"])
+        self.assertEqual(
+            tracker.find_out_of_view_alerts(now_ts=t0 + 80 * 60, threshold_minutes=60),
+            [],
+        )
+
+        # 黃狗重新出現後，離鏡狀態重置
+        tracker.record_observation(
+            matched_pets=["白狗", "黃狗"],
+            now_ts=t0 + 85 * 60,
+            mark_missing_out_of_view=True,
+            posture="走動",
+            emotion="開心",
+            location_hint="右側",
+        )
+        html_out = tracker.format_html(now_ts=t0 + 86 * 60, tz=resolve_tz("Asia/Taipei"))
+        self.assertIn("白狗", html_out)
+        self.assertIn("黃狗", html_out)
+        self.assertIn("右側", html_out)
+        self.assertIn("🟢 在鏡頭內", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()
