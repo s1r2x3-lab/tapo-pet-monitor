@@ -34,11 +34,14 @@ class GeminiPetAnalyzer:
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         timeout: float = 15.0,
     ) -> None:
         self.api_key = api_key.strip()
-        self.model = model.strip() or "gemini-2.5-flash"
+        raw_model = model.strip() or "gemini-3.5-flash-lite"
+        if raw_model in {"gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"}:
+            raw_model = "gemini-3.5-flash-lite"
+        self.model = raw_model
         self._timeout = timeout
         self._client: Any = None
 
@@ -88,7 +91,6 @@ class GeminiPetAnalyzer:
                 }
             ],
             "generationConfig": {
-                "temperature": 0.2,
                 "responseMimeType": "application/json",
             },
         }

@@ -1038,7 +1038,7 @@ class LitePetMonitorBot:
             stream_str = "🟢 串流連線正常"
         else:
             stream_str = "🟡 連線中 / 重連中"
-        ai_str = f"🟢 已啟用 ({self.settings.gemini_model})" if self.analyzer.enabled else "⚪ 未啟用"
+        ai_str = f"🟢 已啟用 ({self.analyzer.model})" if self.analyzer.enabled else "⚪ 未啟用"
         pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "全部寵物"
         person_str = (
             "🟢 嚴格略過（有人入鏡不拍不錄）"
@@ -1110,6 +1110,7 @@ class LitePetMonitorBot:
             err = self.analyzer.last_error or "未知錯誤"
             lines.append(f"• Gemini AI：❌ 呼叫失敗（<code>{html.escape(err)}</code>）")
         else:
+            lines.append(f"• 使用模型：<code>{html.escape(self.analyzer.model)}</code>")
             lines.append(
                 f"• 偵測到目標寵物：<b>{'是（' + html.escape(vision.pet_type) + '）' if vision.has_pet else '否'}</b>"
             )

@@ -79,7 +79,7 @@ class BaseSettings:
     telegram_chat_id: int = 0
     allowed_chat_ids: set[int] = field(default_factory=set)
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     clips_dir: str = "/share/PetMonitor/clips"
     data_dir: str = "/share/PetMonitor/data"
     retention_days: int = 14
@@ -122,7 +122,7 @@ class BaseSettings:
             telegram_chat_id=primary_id,
             allowed_chat_ids=allowed,
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
             clips_dir=os.getenv("CLIPS_DIR", "./clips").strip(),
             data_dir=os.getenv("DATA_DIR", "./data").strip(),
             retention_days=int(os.getenv("RETENTION_DAYS", "14")),

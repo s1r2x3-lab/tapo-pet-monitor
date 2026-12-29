@@ -302,6 +302,12 @@ class TestNasLite(unittest.TestCase):
         assert fuzzy_desc is not None
         self.assertEqual(fuzzy_desc.matched_pets, ["白狗"])
 
+        # 7. 舊 .env 殘留的 gemini-2.5-flash 自動升級為最新預設模型，並具備備援候選清單
+        legacy_analyzer = LiteGeminiAnalyzer("dummy-key", "gemini-2.5-flash")
+        self.assertEqual(legacy_analyzer.model, "gemini-3.5-flash-lite")
+        self.assertIn("gemini-3.8-flash", legacy_analyzer._candidate_models())
+        self.assertIn("gemini-flash-latest", legacy_analyzer._candidate_models())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -370,15 +370,44 @@ class TapoOnvifPtzClient:
             return False
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+LEGACY_DEPRECATED_MODELS = {
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-exp",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+}
+FALLBACK_GEMINI_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash-lite",
+)
+
+
 class LiteGeminiAnalyzer:
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
         self.api_key = api_key.strip()
-        self.model = model.strip() or "gemini-2.5-flash"
+        raw_model = model.strip() or DEFAULT_GEMINI_MODEL
+        if raw_model in LEGACY_DEPRECATED_MODELS:
+            logger.info("偵測到舊版受限模型 %s，自動升級為 %s。", raw_model, DEFAULT_GEMINI_MODEL)
+            raw_model = DEFAULT_GEMINI_MODEL
+        self.model = raw_model
         self.last_error: str = ""
 
     @property
     def enabled(self) -> bool:
         return bool(self.api_key)
+
+    def _candidate_models(self) -> list[str]:
+        candidates = [self.model]
+        for m in FALLBACK_GEMINI_MODELS:
+            if m not in candidates:
+                candidates.append(m)
+        return candidates
 
     async def analyze(
         self,
@@ -426,26 +455,57 @@ class LiteGeminiAnalyzer:
                 }
             )
 
+        # Gemini 3.6+ 棄用 temperature 等舊參數，保留 responseMimeType 即可相容全系列模型
         payload = {
             "contents": [{"parts": parts}],
             "generationConfig": {
-                "temperature": 0.2,
                 "responseMimeType": "application/json",
             },
         }
 
-        url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
         self.last_error = ""
         try:
             async with httpx.AsyncClient(timeout=22.0) as client:
-                resp = await client.post(url, params={"key": self.api_key}, json=payload)
-                resp.raise_for_status()
-                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                allowed = set(pet_profiles.keys()) if pet_profiles else None
-                parsed = self.parse_response(text, allowed_pets=allowed)
-                if parsed is None:
-                    self.last_error = "Gemini 回傳格式無法解析"
-                return parsed
+                tried: set[str] = set()
+                candidates = self._candidate_models()
+                discovered = False
+                idx = 0
+                while idx < len(candidates):
+                    candidate = candidates[idx]
+                    idx += 1
+                    if candidate in tried:
+                        continue
+                    tried.add(candidate)
+                    url = f"{GEMINI_API_BASE}/{candidate}:generateContent"
+                    resp = await client.post(url, params={"key": self.api_key}, json=payload)
+                    if resp.status_code == 404:
+                        detail = ""
+                        try:
+                            detail = str(resp.json().get("error", {}).get("message", "")).strip()
+                        except Exception:
+                            pass
+                        self.last_error = f"Gemini HTTP 404 ({candidate}: {detail[:80]})"
+                        logger.warning("模型 %s 回傳 404（%s），自動嘗試下一個可用模型...", candidate, detail[:80])
+                        if idx == len(candidates) and not discovered:
+                            discovered = True
+                            for extra in await self._discover_flash_models(client):
+                                if extra not in tried and extra not in candidates:
+                                    candidates.append(extra)
+                        continue
+                    resp.raise_for_status()
+                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    if candidate != self.model:
+                        logger.info("已自動切換為可用 Gemini 模型：%s", candidate)
+                        self.model = candidate
+                    allowed = set(pet_profiles.keys()) if pet_profiles else None
+                    parsed = self.parse_response(text, allowed_pets=allowed)
+                    if parsed is None:
+                        self.last_error = "Gemini 回傳格式無法解析"
+                    else:
+                        self.last_error = ""
+                    return parsed
+            logger.warning("所有候選 Gemini 模型皆無法使用：%s", self.last_error)
+            return None
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             detail = ""
@@ -461,6 +521,30 @@ class LiteGeminiAnalyzer:
             self.last_error = f"{type(exc).__name__}"
             logger.warning("Gemini 分析失敗（若已開啟只測寵物模式將略過此動態，避免誤報人影）：%s", self.last_error)
             return None
+
+    async def _discover_flash_models(self, client: Any) -> list[str]:
+        """向 Gemini API 動態查詢此金鑰目前可用的 Flash 模型作為最終備援。"""
+        try:
+            resp = await client.get(GEMINI_API_BASE, params={"key": self.api_key})
+            resp.raise_for_status()
+            models = resp.json().get("models", [])
+        except Exception:
+            return []
+        found: list[str] = []
+        skip_tokens = ("tts", "audio", "image", "live", "embedding", "aqa", "robotics")
+        for item in models:
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(item.get("name", "")).strip()
+            short = raw_name.removeprefix("models/")
+            low = short.lower()
+            if "flash" not in low or short in LEGACY_DEPRECATED_MODELS:
+                continue
+            if any(tok in low for tok in skip_tokens):
+                continue
+            found.append(short)
+        return sorted(found, reverse=True)
 
     @staticmethod
     def _match_allowed_pet(name: str, allowed_pets: set[str]) -> str | None:
