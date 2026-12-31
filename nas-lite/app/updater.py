@@ -6,14 +6,18 @@ import io
 import json
 import os
 import py_compile
+import re
 import shutil
 import tarfile
 import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 GITHUB_API_BASE = "https://api.github.com"
+GITHUB_WEB_BASE = "https://github.com"
+GITHUB_CODELOAD_BASE = "https://codeload.github.com"
 
 
 @dataclass(frozen=True)
@@ -80,7 +84,40 @@ class LiteGitHubUpdater:
         self.write_state(state)
         return sha or "latest"
 
-    async def check_update(self) -> LiteUpdateCheck:
+    @staticmethod
+    def _parse_commits_atom(xml_text: str) -> tuple[str, str]:
+        """解析 GitHub commits Atom feed（免 API 限流），回傳 (latest_sha, commit_message)。"""
+        root = ET.fromstring(xml_text)
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        entry = root.find("a:entry", ns) or root.find("entry")
+        if entry is None:
+            raise RuntimeError("GitHub Atom feed 內找不到最新提交紀錄。")
+        id_el = entry.find("a:id", ns)
+        if id_el is None:
+            id_el = entry.find("id")
+        title_el = entry.find("a:title", ns)
+        if title_el is None:
+            title_el = entry.find("title")
+        raw_id = (id_el.text or "").strip() if id_el is not None else ""
+        m = re.search(r"([0-9a-fA-F]{40})", raw_id)
+        if not m:
+            raise RuntimeError("無法從 GitHub Atom feed 解析 commit SHA。")
+        sha = m.group(1).lower()
+        msg = " ".join(((title_el.text or "") if title_el is not None else "").split()).strip()
+        return sha, msg
+
+    async def _check_via_atom(self) -> tuple[str, str]:
+        import httpx
+
+        url = f"{GITHUB_WEB_BASE}/{self.repo}/commits/{self.branch}.atom"
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            resp = await client.get(url, headers={"User-Agent": "tapo-pet-monitor-nas-lite"})
+            if resp.status_code == 404:
+                raise RuntimeError(f"找不到 {self.repo}（Private 儲存庫請填入唯讀 GITHUB_TOKEN）")
+            resp.raise_for_status()
+            return self._parse_commits_atom(resp.text)
+
+    async def _check_via_api(self) -> tuple[str, str]:
         import httpx
 
         url = f"{GITHUB_API_BASE}/repos/{self.repo}/commits/{self.branch}"
@@ -90,9 +127,30 @@ class LiteGitHubUpdater:
                 raise RuntimeError(f"找不到 {self.repo}（Private 儲存庫請填入唯讀 GITHUB_TOKEN）")
             resp.raise_for_status()
             data = resp.json()
-
         latest_sha = str(data["sha"])
         msg = str(data.get("commit", {}).get("message", "")).splitlines()[0].strip()
+        return latest_sha, msg
+
+    async def check_update(self) -> LiteUpdateCheck:
+        # 公開儲存庫無 Token 時優先走 Atom feed（完全不受 GitHub API 60次/小時限流影響）
+        methods = (
+            (self._check_via_api, self._check_via_atom)
+            if self.token
+            else (self._check_via_atom, self._check_via_api)
+        )
+        last_exc: Exception | None = None
+        latest_sha = ""
+        msg = ""
+        for fn in methods:
+            try:
+                latest_sha, msg = await fn()
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+
         current_sha = str(self.read_state().get("current_sha", ""))
         return LiteUpdateCheck(
             repo=self.repo,
@@ -107,13 +165,31 @@ class LiteGitHubUpdater:
         import httpx
 
         ref = target_sha or self.branch
-        url = f"{GITHUB_API_BASE}/repos/{self.repo}/tarball/{ref}"
+        codeload_url = f"{GITHUB_CODELOAD_BASE}/{self.repo}/tar.gz/{ref}"
+        api_url = f"{GITHUB_API_BASE}/repos/{self.repo}/tarball/{ref}"
+        urls = (api_url, codeload_url) if self.token else (codeload_url, api_url)
+
+        tar_bytes: bytes | None = None
+        last_exc: Exception | None = None
         async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
-            resp = await client.get(url, headers=self._headers())
-            if resp.status_code == 404:
-                raise RuntimeError("下載更新檔失敗（Private 儲存庫請填入 GITHUB_TOKEN）")
-            resp.raise_for_status()
-            tar_bytes = resp.content
+            for url in urls:
+                try:
+                    headers = (
+                        self._headers()
+                        if url.startswith(GITHUB_API_BASE)
+                        else {"User-Agent": "tapo-pet-monitor-nas-lite"}
+                    )
+                    resp = await client.get(url, headers=headers)
+                    if resp.status_code == 404:
+                        raise RuntimeError("下載更新檔失敗（Private 儲存庫請填入 GITHUB_TOKEN）")
+                    resp.raise_for_status()
+                    tar_bytes = resp.content
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+        if tar_bytes is None:
+            raise last_exc or RuntimeError("下載更新包失敗")
         return self.apply_tarball_bytes(tar_bytes, new_sha=ref)
 
     def apply_tarball_bytes(self, tar_bytes: bytes, *, new_sha: str) -> LiteUpdateApply:

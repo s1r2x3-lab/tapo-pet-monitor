@@ -340,6 +340,8 @@ class LitePetMonitorBot:
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-threads",
+                    "1",
                     "-user_agent",
                     "LibVLC/3.0.20",
                     "-rtsp_transport",
@@ -2391,11 +2393,27 @@ class LitePetMonitorBot:
         try:
             info = await self.updater.check_update()
         except Exception as exc:
-            err = f"❌ 檢查更新失敗：<code>{html.escape(str(exc))}</code>"
+            err = (
+                f"❌ 檢查版本失敗：<code>{html.escape(str(exc))}</code>\n\n"
+                "💡 仍可點下方按鈕直接強制下載最新版並重啟："
+            )
+            fallback_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🚀 直接下載最新版並自動重啟",
+                            callback_data=f"upd:apply:{self.updater.branch}",
+                        )
+                    ],
+                    [InlineKeyboardButton("🔄 重新檢查", callback_data="upd:check")],
+                ]
+            )
             if edit_msg:
-                await edit_msg.edit_text(err, parse_mode=ParseMode.HTML)
+                await edit_msg.edit_text(err, parse_mode=ParseMode.HTML, reply_markup=fallback_kb)
             else:
-                await self._app.bot.send_message(chat_id=chat_id, text=err, parse_mode=ParseMode.HTML)
+                await self._app.bot.send_message(
+                    chat_id=chat_id, text=err, parse_mode=ParseMode.HTML, reply_markup=fallback_kb
+                )
             return
         cur = info.current_sha[:7] if info.current_sha else "初始版"
         text = (
@@ -3209,6 +3227,7 @@ class LitePetMonitorBot:
         app = (
             Application.builder()
             .token(self.settings.telegram_bot_token)
+            .concurrent_updates(True)
             .post_init(self._post_init)
             .post_shutdown(self._post_shutdown)
             .build()
