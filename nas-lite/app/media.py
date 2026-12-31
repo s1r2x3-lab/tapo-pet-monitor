@@ -167,7 +167,7 @@ class TapoMediaClient:
             )
             writer.close()
             try:
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except Exception:
                 pass
             _ = reader
@@ -222,7 +222,7 @@ class TapoMediaClient:
             finally:
                 writer.close()
                 try:
-                    await writer.wait_closed()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
                 except Exception:
                     pass
 
@@ -349,7 +349,10 @@ class TapoMediaClient:
                     err_tail = raw_err.decode("utf-8", errors="replace").strip()
                 except Exception:
                     pass
-            await proc.wait()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
             suffix = f"（{err_tail[:100]}）" if err_tail else "（可能 RTSP 連線數已滿、Wi-Fi 訊號不穩，或新 C200 需在 Tapo App 重開機一次）"
             raise RuntimeError(f"擷取 Tapo {stream} 畫面逾時{suffix}")
 
@@ -403,7 +406,10 @@ class TapoMediaClient:
                 )
             except asyncio.TimeoutError:
                 proc.kill()
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
                 raise RuntimeError("連續擷取 Tapo 多張畫面逾時")
 
             frames = [p.read_bytes() for p in sorted(Path(tmp_dir).glob("frame_*.jpg"))]
@@ -486,7 +492,10 @@ class TapoMediaClient:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
-            await proc.wait()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
             return False
         if proc.returncode != 0:
             logger.warning("FFmpeg 錯誤：%s", stderr.decode("utf-8", errors="replace").strip())
@@ -895,7 +904,7 @@ async def scan_lan_tapo_cameras(
             _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
             writer.close()
             try:
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except Exception:
                 pass
             return True
@@ -918,7 +927,7 @@ async def scan_lan_tapo_cameras(
             finally:
                 writer.close()
                 try:
-                    await writer.wait_closed()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
                 except Exception:
                     pass
         except Exception:

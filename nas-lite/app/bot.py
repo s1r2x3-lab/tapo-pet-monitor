@@ -1533,13 +1533,20 @@ class LitePetMonitorBot:
         async def _snap_one(cam: _CameraRuntime) -> None:
             assert self._app is not None
             try:
-                img = await self._capture_snapshot_resilient(cam.entry.key)
+                img = await asyncio.wait_for(
+                    self._capture_snapshot_resilient(cam.entry.key), timeout=35.0
+                )
                 buf = io.BytesIO(img)
                 buf.name = f"tapo_live_{cam.entry.key}.jpg"
                 await self._app.bot.send_photo(
                     chat_id=chat_id,
                     photo=buf,
                     caption=f"📸 【{cam.entry.name}】Tapo 即時畫面",
+                )
+            except asyncio.TimeoutError:
+                await self._app.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ 【{cam.entry.name}】擷取逾時（超過 35 秒無回應）",
                 )
             except Exception as exc:
                 await self._app.bot.send_message(
