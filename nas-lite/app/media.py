@@ -13,7 +13,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import quote
 
 from app.config import BaseSettings, resolve_tz
 
@@ -108,14 +109,53 @@ def evaluate_pet_only_filter(
 class TapoMediaClient:
     """透過系統內建 ffmpeg 直接抓取 Tapo 截圖與零轉碼 MP4 短片（極省 TS-131P CPU）。"""
 
-    def __init__(self, settings: BaseSettings) -> None:
+    def __init__(
+        self,
+        settings: BaseSettings,
+        ip_provider: Callable[[], str] | None = None,
+    ) -> None:
         self.settings = settings
+        self._ip_provider = ip_provider
         self.tz = resolve_tz(settings.tz)
         self.clips_dir = Path(settings.clips_dir)
         self.clips_dir.mkdir(parents=True, exist_ok=True)
 
-    async def capture_snapshot(self, stream: str = "stream1") -> bytes:
-        url = self.settings.rtsp_url(stream)
+    @property
+    def current_ip(self) -> str:
+        if self._ip_provider is not None:
+            val = self._ip_provider().strip()
+            if val:
+                return val
+        return self.settings.tapo_ip
+
+    def rtsp_url(self, stream: str = "stream1") -> str:
+        user = quote(self.settings.tapo_user, safe="")
+        pwd = quote(self.settings.tapo_password, safe="")
+        return f"rtsp://{user}:{pwd}@{self.current_ip}:{self.settings.tapo_rtsp_port}/{stream}"
+
+    async def check_rtsp_port(self, timeout: float = 3.0) -> tuple[bool, str]:
+        """3 秒內快速檢查 Tapo RTSP 埠是否可連線，區分 IP 跳號／離線與串流忙碌。"""
+        ip = self.current_ip
+        port = self.settings.tapo_rtsp_port
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, port), timeout=timeout
+            )
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            _ = reader
+            return True, ""
+        except Exception:
+            return (
+                False,
+                f"無法連線至 Tapo {ip}:{port}（攝影機離線或 IP 已變更，請確認 Tapo App 的 IP 後可用 /setip 新IP 立即修改）",
+            )
+
+    async def capture_snapshot(self, stream: str = "stream1", timeout: float = 12.0) -> bytes:
+        url = self.rtsp_url(stream)
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -125,6 +165,16 @@ class TapoMediaClient:
             "LibVLC/3.0.20",
             "-rtsp_transport",
             "tcp",
+            "-rw_timeout",
+            "8000000",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-analyzeduration",
+            "1000000",
+            "-probesize",
+            "1000000",
             "-i",
             url,
             "-frames:v",
@@ -143,10 +193,11 @@ class TapoMediaClient:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
-            raise RuntimeError("擷取 Tapo 即時畫面逾時（請確認攝影機連線）")
+            await proc.wait()
+            raise RuntimeError(f"擷取 Tapo {stream} 畫面逾時（可能 RTSP 連線數已滿或訊號不穩）")
 
         if proc.returncode != 0 or not stdout:
             err = stderr.decode("utf-8", errors="replace").strip()
@@ -160,7 +211,7 @@ class TapoMediaClient:
         stream: str = "stream1",
     ) -> list[bytes]:
         """以單一 RTSP 連線連續擷取多張畫面（預設 3 張、間隔 1.5 秒），供 VLM 精準判讀連續動作。"""
-        url = self.settings.rtsp_url(stream)
+        url = self.rtsp_url(stream)
         fps_expr = f"1/{interval_seconds:g}"
         with tempfile.TemporaryDirectory(prefix="tapo_burst_") as tmp_dir:
             out_pattern = str(Path(tmp_dir) / "frame_%02d.jpg")
@@ -173,6 +224,12 @@ class TapoMediaClient:
                 "LibVLC/3.0.20",
                 "-rtsp_transport",
                 "tcp",
+                "-rw_timeout",
+                "8000000",
+                "-analyzeduration",
+                "1000000",
+                "-probesize",
+                "1000000",
                 "-i",
                 url,
                 "-vf",
@@ -190,7 +247,7 @@ class TapoMediaClient:
             )
             try:
                 _, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=count * interval_seconds + 20.0
+                    proc.communicate(), timeout=count * interval_seconds + 15.0
                 )
             except asyncio.TimeoutError:
                 proc.kill()
@@ -208,7 +265,7 @@ class TapoMediaClient:
         day_dir = self.clips_dir / now.strftime("%Y-%m-%d")
         day_dir.mkdir(parents=True, exist_ok=True)
         out_path = day_dir / f"pet_{now.strftime('%H%M%S')}.mp4"
-        url = self.settings.rtsp_url(stream)
+        url = self.rtsp_url(stream)
 
         # 視訊直接 -c:v copy 零轉碼（幾乎不吃 TS-131P CPU），音訊轉 AAC 確保 iPhone 原生可播
         cmd_with_audio = [
@@ -221,6 +278,8 @@ class TapoMediaClient:
             "LibVLC/3.0.20",
             "-rtsp_transport",
             "tcp",
+            "-rw_timeout",
+            "8000000",
             "-i",
             url,
             "-t",
@@ -248,6 +307,8 @@ class TapoMediaClient:
                 "LibVLC/3.0.20",
                 "-rtsp_transport",
                 "tcp",
+                "-rw_timeout",
+                "8000000",
                 "-i",
                 url,
                 "-t",
@@ -276,6 +337,7 @@ class TapoMediaClient:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
+            await proc.wait()
             return False
         if proc.returncode != 0:
             logger.warning("FFmpeg 錯誤：%s", stderr.decode("utf-8", errors="replace").strip())
@@ -299,9 +361,20 @@ class TapoMediaClient:
 class TapoOnvifPtzClient:
     """純 Python SOAP WS-Security 控制 Tapo ONVIF 雲台（免裝重型 onvif-zeep / lxml）。"""
 
-    def __init__(self, settings: BaseSettings) -> None:
+    def __init__(
+        self,
+        settings: BaseSettings,
+        ip_provider: Callable[[], str] | None = None,
+    ) -> None:
         self.settings = settings
-        self.ptz_url = f"http://{settings.tapo_ip}:{settings.tapo_onvif_port}/onvif/service"
+        self._ip_provider = ip_provider
+
+    @property
+    def ptz_url(self) -> str:
+        ip = self._ip_provider().strip() if self._ip_provider is not None else ""
+        if not ip:
+            ip = self.settings.tapo_ip
+        return f"http://{ip}:{self.settings.tapo_onvif_port}/onvif/service"
 
     def _wsse_header(self) -> str:
         nonce_raw = os.urandom(16)

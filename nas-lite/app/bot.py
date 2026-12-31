@@ -82,8 +82,8 @@ class LitePetMonitorBot:
         self.tz = resolve_tz(settings.tz)
         self.store = LiteConfigStore(settings)
         self.storage = LiteEventStorage(str(Path(settings.data_dir) / "lite_events.db"), settings.tz)
-        self.media = TapoMediaClient(settings)
-        self.ptz = TapoOnvifPtzClient(settings)
+        self.media = TapoMediaClient(settings, ip_provider=self._active_tapo_ip)
+        self.ptz = TapoOnvifPtzClient(settings, ip_provider=self._active_tapo_ip)
         self.analyzer = LiteGeminiAnalyzer(self.store.config.gemini_api_key, settings.gemini_model)
         self.updater = LiteGitHubUpdater(
             repo=settings.github_repo,
@@ -101,6 +101,9 @@ class LitePetMonitorBot:
         self._monitor_task: asyncio.Task[None] | None = None
         self._daily_task: asyncio.Task[None] | None = None
         self._checkin_task: asyncio.Task[None] | None = None
+        self._monitor_proc: asyncio.subprocess.Process | None = None
+        self._monitor_resume_event = asyncio.Event()
+        self._monitor_resume_event.set()
         self._stream_connected = False
         self._muted_until = 0.0
         self._last_alert_ts = 0.0
@@ -109,6 +112,7 @@ class LitePetMonitorBot:
         self._analyzing = False
         self._recording_lock = asyncio.Lock()
         self._ptz_scan_lock = asyncio.Lock()
+        self._snapshot_lock = asyncio.Lock()
         self._last_daily_sent = ""
         self._missing_key_warned = False
 
@@ -121,6 +125,9 @@ class LitePetMonitorBot:
         self._pet_alerts_sent = 0
         self._skipped_count = 0
         self._last_event_summary = "尚無動態觸發"
+
+    def _active_tapo_ip(self) -> str:
+        return self.cfg.tapo_ip.strip() or self.settings.tapo_ip
 
     @staticmethod
     def _normalize_pet_display(raw_pet_type: str) -> str:
@@ -150,14 +157,46 @@ class LitePetMonitorBot:
     def is_muted(self) -> bool:
         return time.time() < self._muted_until
 
+    async def _capture_snapshot_resilient(self) -> bytes:
+        """高可靠截圖：先做 3 秒埠檢查；若 Tapo 2 連線額滿導致逾時，自動暫讓背景串流槽位再重試。"""
+        async with self._snapshot_lock:
+            ok_port, port_err = await self.media.check_rtsp_port(timeout=3.0)
+            if not ok_port:
+                raise RuntimeError(port_err)
+
+            try:
+                return await self.media.capture_snapshot("stream1", timeout=10.0)
+            except Exception as first_exc:
+                logger.warning("stream1 即時截圖失敗（%s），暫時讓出背景監控連線並重試...", first_exc)
+
+            # 暫停背景 stream2 監控以釋放 Tapo C200 有限的 RTSP 連線槽位
+            self._monitor_resume_event.clear()
+            try:
+                proc = self._monitor_proc
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.6)
+                try:
+                    return await self.media.capture_snapshot("stream1", timeout=12.0)
+                except Exception as second_exc:
+                    logger.warning("讓出連線後 stream1 仍失敗（%s），改抓 stream2...", second_exc)
+                    return await self.media.capture_snapshot("stream2", timeout=10.0)
+            finally:
+                self._monitor_resume_event.set()
+
     # ------------------------------------------------------------------
     # 背景 1-FPS 極輕量 FFmpeg 串流動態偵測迴圈
     # ------------------------------------------------------------------
 
     async def _motion_monitor_loop(self) -> None:
-        stream_url = self.settings.rtsp_url("stream2")
         retry_delay = 5.0
         while True:
+            await self._monitor_resume_event.wait()
+            stream_url = self.media.rtsp_url("stream2")
             proc: asyncio.subprocess.Process | None = None
             got_any_frame = False
             try:
@@ -170,6 +209,8 @@ class LitePetMonitorBot:
                     "LibVLC/3.0.20",
                     "-rtsp_transport",
                     "tcp",
+                    "-rw_timeout",
+                    "8000000",
                     "-i",
                     stream_url,
                     "-vf",
@@ -185,6 +226,7 @@ class LitePetMonitorBot:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
+                self._monitor_proc = proc
                 assert proc.stdout is not None
                 prev_frame: bytes | None = None
 
@@ -239,11 +281,18 @@ class LitePetMonitorBot:
                 logger.warning("Tapo 串流監控發生異常：%s", exc)
             finally:
                 self._stream_connected = False
+                if self._monitor_proc is proc:
+                    self._monitor_proc = None
                 if proc is not None:
                     if proc.returncode is None:
                         proc.kill()
                     err_text = ""
-                    if proc.stderr is not None and not asyncio.current_task().cancelled():  # type: ignore[union-attr]
+                    paused_intentionally = not self._monitor_resume_event.is_set()
+                    if (
+                        proc.stderr is not None
+                        and not paused_intentionally
+                        and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
+                    ):
                         try:
                             err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=1.5)
                             err_text = err_bytes.decode("utf-8", errors="replace").strip()
@@ -253,7 +302,11 @@ class LitePetMonitorBot:
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
                     except Exception:
                         pass
-                    if not got_any_frame and not asyncio.current_task().cancelled():  # type: ignore[union-attr]
+                    if (
+                        not got_any_frame
+                        and not paused_intentionally
+                        and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
+                    ):
                         retry_delay = min(60.0, retry_delay * 2.0)
                         logger.warning(
                             "Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
@@ -261,7 +314,11 @@ class LitePetMonitorBot:
                             retry_delay,
                         )
 
-            await asyncio.sleep(retry_delay)
+            if not self._monitor_resume_event.is_set():
+                await self._monitor_resume_event.wait()
+                await asyncio.sleep(0.5)
+            else:
+                await asyncio.sleep(retry_delay)
 
     async def _run_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
         try:
@@ -299,11 +356,11 @@ class LitePetMonitorBot:
                     frames = await self.media.capture_burst_frames(count=3, interval_seconds=1.5)
                     image_bytes = frames[len(frames) // 2]
                 except Exception as burst_exc:
-                    logger.warning("3 連拍失敗，改用單張即時截圖：%s", burst_exc)
-                    image_bytes = await self.media.capture_snapshot("stream1")
+                    logger.warning("3 連拍失敗，改用高可靠單張即時截圖：%s", burst_exc)
+                    image_bytes = await self._capture_snapshot_resilient()
                     frames = [image_bytes]
             else:
-                image_bytes = await self.media.capture_snapshot("stream1")
+                image_bytes = await self._capture_snapshot_resilient()
                 frames = [image_bytes]
         except Exception as exc:
             self._skipped_count += 1
@@ -551,7 +608,7 @@ class LitePetMonitorBot:
         if self._app is None or not self.analyzer.enabled:
             return
         try:
-            img = await self.media.capture_snapshot("stream1")
+            img = await self._capture_snapshot_resilient()
         except Exception as exc:
             logger.warning("定時巡檢截圖失敗：%s", exc)
             return
@@ -676,7 +733,7 @@ class LitePetMonitorBot:
         if self._app is None:
             return
         try:
-            img = await self.media.capture_snapshot("stream1")
+            img = await self._capture_snapshot_resilient()
         except Exception as exc:
             await self._app.bot.send_message(
                 chat_id=chat_id,
@@ -761,7 +818,7 @@ class LitePetMonitorBot:
 
             async def _check_angle(angle_label: str) -> bool:
                 try:
-                    img = await self.media.capture_snapshot("stream1")
+                    img = await self._capture_snapshot_resilient()
                 except Exception as exc:
                     logger.warning("找狗掃描 [%s] 截圖失敗：%s", angle_label, exc)
                     return False
@@ -1163,7 +1220,7 @@ class LitePetMonitorBot:
         if self._app is None:
             return
         try:
-            img = await self.media.capture_snapshot("stream1")
+            img = await self._capture_snapshot_resilient()
             buf = io.BytesIO(img)
             buf.name = "tapo_live.jpg"
             await self._app.bot.send_photo(chat_id=chat_id, photo=buf, caption="📸 Tapo 即時畫面")
@@ -1420,6 +1477,33 @@ class LitePetMonitorBot:
         await update.effective_chat.send_message("✅ 已更新 Gemini API Key 並啟用純寵物偵測與行為辨識（原訊息已自動刪除保護）。")  # type: ignore[union-attr]
 
     @_authorized_only
+    async def cmd_setip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        if not context.args:
+            await update.message.reply_text(
+                f"📡 目前 Tapo 位址：<code>{html.escape(self._active_tapo_ip())}</code>\n"
+                "用法：<code>/setip 192.168.0.35</code>（免進 NAS 直接更換 Tapo 區網 IP 並立即重連）",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        new_ip = context.args[0].strip()
+        if not re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", new_ip):
+            await update.message.reply_text("❌ IP 格式不正確，範例：<code>/setip 192.168.0.35</code>", parse_mode=ParseMode.HTML)
+            return
+        self.cfg.tapo_ip = new_ip
+        self.store.save()
+        proc = self._monitor_proc
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+        ok, err = await self.media.check_rtsp_port(timeout=3.0)
+        status_note = "🟢 554 埠連線測試成功，已立即切換！" if ok else f"⚠️ 已儲存但 554 埠暫時連不上：{err}"
+        await update.message.reply_text(
+            f"✅ Tapo IP 已更新為 <code>{html.escape(new_ip)}</code>\n{html.escape(status_note)}",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
     async def cmd_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message:
             msg = await update.message.reply_text("🔍 正在連線 GitHub 檢查最新版...")
@@ -1514,7 +1598,7 @@ class LitePetMonitorBot:
             "<b>🐾 目前在鏡現況：</b>",
             presence_html,
             "",
-            f"• Tapo 位址：<code>{html.escape(self.settings.tapo_ip)}</code>",
+            f"• Tapo 位址：<code>{html.escape(self._active_tapo_ip())}</code>（可用 /setip 修改）",
             f"• Gemini 行為判讀：{ai_str}",
             f"• 鎖定辨識目標：<b>{html.escape(pets_str)}</b>",
             f"• 定時巡檢／離鏡：{checkin_str}",
@@ -1542,7 +1626,7 @@ class LitePetMonitorBot:
         if self._app is None:
             return
         try:
-            img = await self.media.capture_snapshot("stream1")
+            img = await self._capture_snapshot_resilient()
         except Exception as exc:
             await self._app.bot.send_message(
                 chat_id=chat_id,
@@ -1862,6 +1946,7 @@ class LitePetMonitorBot:
                 BotCommand("members", "👨‍👩‍👧 管理 iPhone 家人共用"),
                 BotCommand("setzone", "📍 新增自訂監控區域"),
                 BotCommand("setkey", "🤖 設定 Gemini API Key"),
+                BotCommand("setip", "📡 更改 Tapo 攝影機區網 IP"),
                 BotCommand("mute", "🔕 暫停推播通知"),
                 BotCommand("unmute", "🔔 恢復推播通知"),
                 BotCommand("update", "🔄 從 GitHub 一鍵更新"),
@@ -1941,6 +2026,7 @@ class LitePetMonitorBot:
             ("setzone", self.cmd_setzone),
             ("setpets", self.cmd_setpets),
             ("setkey", self.cmd_setkey),
+            ("setip", self.cmd_setip),
             ("update", self.cmd_update),
             ("status", self.cmd_status),
         ]:

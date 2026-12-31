@@ -139,6 +139,7 @@ class LiteRuntimeConfig:
     """所有可在 Telegram 內點按鈕修改並持久化的設定。"""
 
     allowed_chat_ids: set[int] = field(default_factory=set)
+    tapo_ip: str = ""
     motion_threshold: float = 0.035  # 3.5% 像素變化觸發（越低越靈敏）
     cooldown_seconds: int = 60
     auto_record_clip: bool = True
@@ -158,6 +159,7 @@ class LiteRuntimeConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "allowed_chat_ids": sorted(self.allowed_chat_ids),
+            "tapo_ip": self.tapo_ip,
             "motion_threshold": self.motion_threshold,
             "cooldown_seconds": self.cooldown_seconds,
             "auto_record_clip": self.auto_record_clip,
@@ -193,6 +195,7 @@ class LiteConfigStore:
         self.store_path = store_path or (Path(base.data_dir) / "lite_settings.json")
         self.config = LiteRuntimeConfig(
             allowed_chat_ids=set(base.allowed_chat_ids),
+            tapo_ip=base.tapo_ip,
             motion_threshold=float(os.getenv("MOTION_THRESHOLD", "0.035")),
             cooldown_seconds=int(os.getenv("NOTIFY_COOLDOWN_SECONDS", "60")),
             auto_record_clip=_parse_bool(os.getenv("AUTO_RECORD_CLIP", "true"), True),
@@ -233,6 +236,8 @@ class LiteConfigStore:
             ids = {int(x) for x in raw["allowed_chat_ids"]}
             ids.add(self.base.telegram_chat_id)
             self.config.allowed_chat_ids = ids
+        if "tapo_ip" in raw and str(raw["tapo_ip"]).strip():
+            self.config.tapo_ip = str(raw["tapo_ip"]).strip()
         if "motion_threshold" in raw:
             self.config.motion_threshold = max(0.005, min(0.30, float(raw["motion_threshold"])))
         if "cooldown_seconds" in raw:
