@@ -367,6 +367,71 @@ class TestNasLite(unittest.TestCase):
         self.assertIn("右側", html_out)
         self.assertIn("🟢 在鏡頭內", html_out)
 
+    def test_multi_camera_config_and_media_clients(self) -> None:
+        from app.media import TapoMediaClient, TapoOnvifPtzClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = BaseSettings(
+                tapo_ip="192.168.0.35",
+                tapo_user="shared_user",
+                tapo_password="shared_pass",
+                telegram_bot_token="tok",
+                telegram_chat_id=1001,
+                allowed_chat_ids={1001},
+                data_dir=tmp,
+                clips_dir=tmp,
+            )
+            store = LiteConfigStore(base)
+            self.assertIn("cam1", store.config.cameras)
+            self.assertEqual(store.config.cameras["cam1"].ip, "192.168.0.35")
+
+            # 新增第二台共用帳密的攝影機
+            cam2 = store.upsert_camera(name="房間", ip="192.168.0.36")
+            self.assertEqual(cam2.key, "cam2")
+            self.assertEqual(cam2.user, "")
+            self.assertEqual(cam2.password, "")
+
+            # 新增第三台獨立帳密的攝影機
+            cam3 = store.upsert_camera(name="陽台", ip="192.168.0.37", user="u3", password="p/3")
+            self.assertEqual(cam3.key, "cam3")
+
+            # 改名與查找
+            renamed = store.rename_camera("cam1", "客廳主鏡頭")
+            self.assertIsNotNone(renamed)
+            self.assertEqual(store.find_camera("客廳主鏡頭").key, "cam1")  # type: ignore[union-attr]
+            self.assertEqual(store.find_camera("房間").ip, "192.168.0.36")  # type: ignore[union-attr]
+
+            # 持久化重載驗證
+            reloaded = LiteConfigStore(base)
+            self.assertEqual(set(reloaded.config.cameras.keys()), {"cam1", "cam2", "cam3"})
+            self.assertEqual(reloaded.config.cameras["cam1"].name, "客廳主鏡頭")
+            self.assertEqual(reloaded.config.cameras["cam2"].ip, "192.168.0.36")
+            self.assertEqual(reloaded.config.cameras["cam3"].user, "u3")
+
+            # 驗證媒體與 ONVIF 用戶端依各台攝影機解析 IP 與帳密
+            m2 = TapoMediaClient(base, camera=reloaded.config.cameras["cam2"])
+            self.assertEqual(
+                m2.rtsp_url("stream2"),
+                "rtsp://shared_user:shared_pass@192.168.0.36:554/stream2",
+            )
+            m3 = TapoMediaClient(base, camera=reloaded.config.cameras["cam3"])
+            self.assertEqual(
+                m3.rtsp_url("stream1"),
+                "rtsp://u3:p%2F3@192.168.0.37:554/stream1",
+            )
+            ptz2 = TapoOnvifPtzClient(base, camera=reloaded.config.cameras["cam2"])
+            self.assertEqual(ptz2.ptz_url, "http://192.168.0.36:2020/onvif/service")
+            self.assertIn("<Username>shared_user</Username>", ptz2._wsse_header())
+            ptz3 = TapoOnvifPtzClient(base, camera=reloaded.config.cameras["cam3"])
+            self.assertEqual(ptz3.ptz_url, "http://192.168.0.37:2020/onvif/service")
+            self.assertIn("<Username>u3</Username>", ptz3._wsse_header())
+
+            # 刪除攝影機，並確認最後一台受保護不可刪除
+            self.assertIsNotNone(reloaded.remove_camera("陽台"))
+            self.assertIsNotNone(reloaded.remove_camera("房間"))
+            self.assertEqual(len(reloaded.config.cameras), 1)
+            self.assertIsNone(reloaded.remove_camera("cam1"))
+
 
 if __name__ == "__main__":
     unittest.main()

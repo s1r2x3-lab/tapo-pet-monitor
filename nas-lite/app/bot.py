@@ -10,6 +10,7 @@ import os
 import re
 import time
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -37,6 +38,7 @@ from app.config import (
     DEFAULT_PET_PROFILES,
     LEGACY_PET_NAME_MAP,
     BaseSettings,
+    CameraEntry,
     LiteConfigStore,
     ZoneRect,
     resolve_tz,
@@ -55,6 +57,33 @@ from app.updater import LiteGitHubUpdater
 
 logger = logging.getLogger(__name__)
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+IPV4_PATTERN = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+
+
+@dataclass
+class _CameraRuntime:
+    """單台 Tapo 攝影機的獨立執行狀態、連線鎖與背景監控行程。"""
+
+    entry: CameraEntry
+    media: TapoMediaClient
+    ptz: TapoOnvifPtzClient
+    monitor_task: asyncio.Task[None] | None = None
+    monitor_proc: asyncio.subprocess.Process | None = None
+    monitor_resume_event: asyncio.Event = field(default_factory=asyncio.Event)
+    snapshot_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    recording_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    stream_connected: bool = False
+    frames_received: int = 0
+    last_frame_ts: float = 0.0
+    last_motion_ratio: float = 0.0
+    peak_motion_ratio: float = 0.0
+    last_alert_ts: float = 0.0
+    last_check_ts: float = 0.0
+    analyzing: bool = False
+    last_event_summary: str = "尚無動態觸發"
+
+    def __post_init__(self) -> None:
+        self.monitor_resume_event.set()
 
 
 def _authorized_only(
@@ -82,8 +111,10 @@ class LitePetMonitorBot:
         self.tz = resolve_tz(settings.tz)
         self.store = LiteConfigStore(settings)
         self.storage = LiteEventStorage(str(Path(settings.data_dir) / "lite_events.db"), settings.tz)
-        self.media = TapoMediaClient(settings, ip_provider=self._active_tapo_ip)
-        self.ptz = TapoOnvifPtzClient(settings, ip_provider=self._active_tapo_ip)
+        self._cams: dict[str, _CameraRuntime] = {
+            key: self._build_camera_runtime(entry)
+            for key, entry in self.store.config.cameras.items()
+        }
         self.analyzer = LiteGeminiAnalyzer(self.store.config.gemini_api_key, settings.gemini_model)
         self.updater = LiteGitHubUpdater(
             repo=settings.github_repo,
@@ -98,25 +129,15 @@ class LitePetMonitorBot:
         self._seed_presence_from_today()
 
         self._app: Application | None = None
-        self._monitor_task: asyncio.Task[None] | None = None
         self._daily_task: asyncio.Task[None] | None = None
         self._checkin_task: asyncio.Task[None] | None = None
-        self._monitor_proc: asyncio.subprocess.Process | None = None
-        self._monitor_resume_event = asyncio.Event()
-        self._monitor_resume_event.set()
-        self._stream_connected = False
         self._muted_until = 0.0
-        self._last_alert_ts = 0.0
-        self._last_check_ts = 0.0
         self._last_checkin_ts = time.time()
-        self._analyzing = False
-        self._recording_lock = asyncio.Lock()
         self._ptz_scan_lock = asyncio.Lock()
-        self._snapshot_lock = asyncio.Lock()
         self._last_daily_sent = ""
         self._missing_key_warned = False
 
-        # 即時監控診斷統計（供 /status 顯示系統是否正常作動與略過原因）
+        # 即時監控診斷總計（供 /status 顯示系統是否正常作動與略過原因）
         self._frames_received = 0
         self._last_frame_ts = 0.0
         self._last_motion_ratio = 0.0
@@ -126,8 +147,72 @@ class LitePetMonitorBot:
         self._skipped_count = 0
         self._last_event_summary = "尚無動態觸發"
 
+    def _build_camera_runtime(self, entry: CameraEntry) -> _CameraRuntime:
+        return _CameraRuntime(
+            entry=entry,
+            media=TapoMediaClient(self.settings, camera=entry),
+            ptz=TapoOnvifPtzClient(self.settings, camera=entry),
+        )
+
+    def _primary_cam(self) -> _CameraRuntime:
+        if "cam1" in self._cams:
+            return self._cams["cam1"]
+        return next(iter(self._cams.values()))
+
+    def _get_cam(self, query_or_key: str | None = None) -> _CameraRuntime | None:
+        if not query_or_key:
+            return self._primary_cam()
+        q = query_or_key.strip().lower()
+        if q in self._cams:
+            return self._cams[q]
+        for cam in self._cams.values():
+            if cam.entry.name.strip().lower() == q:
+                return cam
+        return None
+
+    @property
+    def media(self) -> TapoMediaClient:
+        return self._primary_cam().media
+
+    @property
+    def ptz(self) -> TapoOnvifPtzClient:
+        return self._primary_cam().ptz
+
+    @property
+    def _stream_connected(self) -> bool:
+        return any(c.stream_connected for c in self._cams.values())
+
     def _active_tapo_ip(self) -> str:
-        return self.cfg.tapo_ip.strip() or self.settings.tapo_ip
+        return self._primary_cam().media.current_ip
+
+    def _start_camera_monitor(self, cam_key: str) -> None:
+        cam = self._cams.get(cam_key)
+        if cam is None:
+            return
+        if cam.monitor_task is None or cam.monitor_task.done():
+            cam.monitor_task = asyncio.create_task(self._motion_monitor_loop(cam_key))
+
+    def _stop_camera_monitor(self, cam_key: str) -> None:
+        cam = self._cams.get(cam_key)
+        if cam is None:
+            return
+        if cam.monitor_task and not cam.monitor_task.done():
+            cam.monitor_task.cancel()
+        if cam.monitor_proc and cam.monitor_proc.returncode is None:
+            try:
+                cam.monitor_proc.kill()
+            except Exception:
+                pass
+        cam.stream_connected = False
+
+    @staticmethod
+    def _restart_camera_stream(cam: _CameraRuntime) -> None:
+        proc = cam.monitor_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     @staticmethod
     def _normalize_pet_display(raw_pet_type: str) -> str:
@@ -157,22 +242,27 @@ class LitePetMonitorBot:
     def is_muted(self) -> bool:
         return time.time() < self._muted_until
 
-    async def _capture_snapshot_resilient(self) -> bytes:
-        """高可靠截圖：先做 3 秒埠檢查；若 Tapo 2 連線額滿導致逾時，自動暫讓背景串流槽位再重試。"""
-        async with self._snapshot_lock:
-            ok_port, port_err = await self.media.check_rtsp_port(timeout=3.0)
+    async def _capture_snapshot_resilient(self, cam_key: str | None = None) -> bytes:
+        """高可靠截圖：先做 3 秒埠檢查；若該台 Tapo 2 連線額滿導致逾時，只暫讓該台的背景串流槽位再重試。"""
+        cam = self._get_cam(cam_key) or self._primary_cam()
+        async with cam.snapshot_lock:
+            ok_port, port_err = await cam.media.check_rtsp_port(timeout=3.0)
             if not ok_port:
                 raise RuntimeError(port_err)
 
             try:
-                return await self.media.capture_snapshot("stream1", timeout=10.0)
+                return await cam.media.capture_snapshot("stream1", timeout=10.0)
             except Exception as first_exc:
-                logger.warning("stream1 即時截圖失敗（%s），暫時讓出背景監控連線並重試...", first_exc)
+                logger.warning(
+                    "[%s] stream1 即時截圖失敗（%s），暫時讓出該台背景監控連線並重試...",
+                    cam.entry.name,
+                    first_exc,
+                )
 
-            # 暫停背景 stream2 監控以釋放 Tapo C200 有限的 RTSP 連線槽位
-            self._monitor_resume_event.clear()
+            # 只暫停此攝影機的背景 stream2 監控，完全不影響其他攝影機
+            cam.monitor_resume_event.clear()
             try:
-                proc = self._monitor_proc
+                proc = cam.monitor_proc
                 if proc is not None and proc.returncode is None:
                     proc.kill()
                     try:
@@ -181,22 +271,29 @@ class LitePetMonitorBot:
                         pass
                 await asyncio.sleep(0.6)
                 try:
-                    return await self.media.capture_snapshot("stream1", timeout=12.0)
+                    return await cam.media.capture_snapshot("stream1", timeout=12.0)
                 except Exception as second_exc:
-                    logger.warning("讓出連線後 stream1 仍失敗（%s），改抓 stream2...", second_exc)
-                    return await self.media.capture_snapshot("stream2", timeout=10.0)
+                    logger.warning(
+                        "[%s] 讓出連線後 stream1 仍失敗（%s），改抓 stream2...",
+                        cam.entry.name,
+                        second_exc,
+                    )
+                    return await cam.media.capture_snapshot("stream2", timeout=10.0)
             finally:
-                self._monitor_resume_event.set()
+                cam.monitor_resume_event.set()
 
     # ------------------------------------------------------------------
-    # 背景 1-FPS 極輕量 FFmpeg 串流動態偵測迴圈
+    # 背景 1-FPS 極輕量 FFmpeg 串流動態偵測迴圈（每台攝影機獨立一條）
     # ------------------------------------------------------------------
 
-    async def _motion_monitor_loop(self) -> None:
+    async def _motion_monitor_loop(self, cam_key: str) -> None:
         retry_delay = 5.0
-        while True:
-            await self._monitor_resume_event.wait()
-            stream_url = self.media.rtsp_url("stream2")
+        while cam_key in self._cams:
+            cam = self._cams[cam_key]
+            await cam.monitor_resume_event.wait()
+            if cam_key not in self._cams:
+                break
+            stream_url = cam.media.rtsp_url("stream2")
             proc: asyncio.subprocess.Process | None = None
             got_any_frame = False
             try:
@@ -224,11 +321,11 @@ class LitePetMonitorBot:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                self._monitor_proc = proc
+                cam.monitor_proc = proc
                 assert proc.stdout is not None
                 prev_frame: bytes | None = None
 
-                while True:
+                while cam_key in self._cams:
                     try:
                         frame = await asyncio.wait_for(
                             proc.stdout.readexactly(FRAME_BYTES), timeout=20.0
@@ -236,14 +333,21 @@ class LitePetMonitorBot:
                     except (asyncio.IncompleteReadError, asyncio.TimeoutError):
                         break
 
+                    now_ts = time.time()
+                    cam.frames_received += 1
+                    cam.last_frame_ts = now_ts
                     self._frames_received += 1
-                    self._last_frame_ts = time.time()
+                    self._last_frame_ts = now_ts
 
                     if not got_any_frame:
                         got_any_frame = True
                         retry_delay = 5.0
-                        self._stream_connected = True
-                        logger.info("已連上 Tapo 子串流，開始 1-FPS 輕量寵物動態偵測。")
+                        cam.stream_connected = True
+                        logger.info(
+                            "[%s] 已連上 Tapo 子串流 (%s)，開始 1-FPS 輕量寵物動態偵測。",
+                            cam.entry.name,
+                            cam.media.current_ip,
+                        )
 
                     if prev_frame is not None:
                         match, curr_ratio = evaluate_motion_with_ratio(
@@ -253,21 +357,22 @@ class LitePetMonitorBot:
                             zones=self.cfg.zones,
                             watch_zones=self.cfg.watch_zones,
                         )
+                        cam.last_motion_ratio = curr_ratio
+                        cam.peak_motion_ratio = max(cam.peak_motion_ratio, curr_ratio)
                         self._last_motion_ratio = curr_ratio
                         self._peak_motion_ratio = max(self._peak_motion_ratio, curr_ratio)
                         if match is not None:
-                            now = time.time()
                             if (
-                                not self._analyzing
-                                and (now - self._last_alert_ts) >= self.cfg.cooldown_seconds
-                                and (now - self._last_check_ts) >= 5.0
+                                not cam.analyzing
+                                and (now_ts - cam.last_alert_ts) >= self.cfg.cooldown_seconds
+                                and (now_ts - cam.last_check_ts) >= 5.0
                             ):
-                                self._analyzing = True
-                                self._last_check_ts = now
+                                cam.analyzing = True
+                                cam.last_check_ts = now_ts
                                 self._motion_triggers += 1
                                 asyncio.create_task(
                                     self._run_motion_trigger(
-                                        match.triggered_zones, match.max_ratio
+                                        cam_key, match.triggered_zones, match.max_ratio
                                     )
                                 )
                     prev_frame = frame
@@ -276,16 +381,16 @@ class LitePetMonitorBot:
                     proc.kill()
                 raise
             except Exception as exc:
-                logger.warning("Tapo 串流監控發生異常：%s", exc)
+                logger.warning("[%s] Tapo 串流監控發生異常：%s", cam.entry.name, exc)
             finally:
-                self._stream_connected = False
-                if self._monitor_proc is proc:
-                    self._monitor_proc = None
+                cam.stream_connected = False
+                if cam.monitor_proc is proc:
+                    cam.monitor_proc = None
                 if proc is not None:
                     if proc.returncode is None:
                         proc.kill()
                     err_text = ""
-                    paused_intentionally = not self._monitor_resume_event.is_set()
+                    paused_intentionally = not cam.monitor_resume_event.is_set()
                     if (
                         proc.stderr is not None
                         and not paused_intentionally
@@ -303,34 +408,45 @@ class LitePetMonitorBot:
                     if (
                         not got_any_frame
                         and not paused_intentionally
+                        and cam_key in self._cams
                         and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
                     ):
                         retry_delay = min(60.0, retry_delay * 2.0)
                         logger.warning(
-                            "Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
+                            "[%s] Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
+                            cam.entry.name,
                             err_text or "無資料",
                             retry_delay,
                         )
 
-            if not self._monitor_resume_event.is_set():
-                await self._monitor_resume_event.wait()
+            if cam_key not in self._cams:
+                break
+            if not cam.monitor_resume_event.is_set():
+                await cam.monitor_resume_event.wait()
                 await asyncio.sleep(0.5)
             else:
                 await asyncio.sleep(retry_delay)
 
-    async def _run_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
-        try:
-            await self._handle_motion_trigger(zone_keys, ratio)
-        finally:
-            self._analyzing = False
-
-    async def _handle_motion_trigger(self, zone_keys: list[str], ratio: float) -> None:
-        if self._app is None:
+    async def _run_motion_trigger(self, cam_key: str, zone_keys: list[str], ratio: float) -> None:
+        cam = self._cams.get(cam_key)
+        if cam is None:
             return
+        try:
+            await self._handle_motion_trigger(cam_key, zone_keys, ratio)
+        finally:
+            cam.analyzing = False
+
+    async def _handle_motion_trigger(self, cam_key: str, zone_keys: list[str], ratio: float) -> None:
+        cam = self._cams.get(cam_key)
+        if self._app is None or cam is None:
+            return
+        cam_name = cam.entry.name
         now_str = datetime.now(self.tz).strftime("%H:%M:%S")
         if self.cfg.gemini_filter_pets_only and not self.analyzer.enabled:
             self._skipped_count += 1
-            self._last_event_summary = f"{now_str} 略過：尚未設定 Gemini API Key"
+            msg = f"{now_str} [{cam_name}] 略過：尚未設定 Gemini API Key"
+            cam.last_event_summary = msg
+            self._last_event_summary = msg
             logger.warning("尚未設定 Gemini API Key，已啟用「只測寵物」模式故略過未驗證動態（避免拍到人）。")
             if not self._missing_key_warned:
                 self._missing_key_warned = True
@@ -351,25 +467,28 @@ class LitePetMonitorBot:
         try:
             if self.analyzer.enabled and self.cfg.burst_analysis_enabled:
                 try:
-                    frames = await self.media.capture_burst_frames(count=3, interval_seconds=1.5)
+                    frames = await cam.media.capture_burst_frames(count=3, interval_seconds=1.5)
                     image_bytes = frames[len(frames) // 2]
                 except Exception as burst_exc:
-                    logger.warning("3 連拍失敗，改用高可靠單張即時截圖：%s", burst_exc)
-                    image_bytes = await self._capture_snapshot_resilient()
+                    logger.warning("[%s] 3 連拍失敗，改用高可靠單張即時截圖：%s", cam_name, burst_exc)
+                    image_bytes = await self._capture_snapshot_resilient(cam_key)
                     frames = [image_bytes]
             else:
-                image_bytes = await self._capture_snapshot_resilient()
+                image_bytes = await self._capture_snapshot_resilient(cam_key)
                 frames = [image_bytes]
         except Exception as exc:
             self._skipped_count += 1
-            self._last_event_summary = f"{now_str} ⚠️ 截圖失敗：{str(exc)[:60]}"
-            logger.warning("動態觸發後抓取截圖失敗：%s", exc)
+            msg = f"{now_str} [{cam_name}] ⚠️ 截圖失敗：{str(exc)[:60]}"
+            cam.last_event_summary = msg
+            self._last_event_summary = msg
+            logger.warning("[%s] 動態觸發後抓取截圖失敗：%s", cam_name, exc)
             return
 
         zone_names = [
             self.cfg.zones[k].name if k in self.cfg.zones else k for k in zone_keys
         ]
-        zone_hint = "、".join(zone_names)
+        sub_zone_hint = "、".join(zone_names)
+        zone_hint = f"{cam_name}・{sub_zone_hint}" if sub_zone_hint else cam_name
 
         pet_type = "寵物動態"
         activity = ""
@@ -398,8 +517,10 @@ class LitePetMonitorBot:
             if vision is None and self.analyzer.last_error:
                 detail_reason = f"{reject_reason}（{self.analyzer.last_error}）"
             self._skipped_count += 1
-            self._last_event_summary = f"{now_str} ⏭️ {detail_reason}"
-            logger.info("已略過本次動態觸發：%s", detail_reason)
+            msg = f"{now_str} [{cam_name}] ⏭️ {detail_reason}"
+            cam.last_event_summary = msg
+            self._last_event_summary = msg
+            logger.info("[%s] 已略過本次動態觸發：%s", cam_name, detail_reason)
             return
 
         if vision is not None:
@@ -412,10 +533,12 @@ class LitePetMonitorBot:
             anomaly_reason = vision.anomaly_reason
 
         now_ts = time.time()
-        self._last_alert_ts = now_ts
+        cam.last_alert_ts = now_ts
         self._pet_alerts_sent += 1
         act_note = f"（{activity}）" if activity else ""
-        self._last_event_summary = f"{now_str} ✅ {pet_type}{act_note}"
+        msg = f"{now_str} [{cam_name}] ✅ {pet_type}{act_note}"
+        cam.last_event_summary = msg
+        self._last_event_summary = msg
         if vision is not None and vision.matched_pets:
             self.presence.record_observation(
                 matched_pets=vision.matched_pets,
@@ -425,12 +548,12 @@ class LitePetMonitorBot:
                 emotion=emotion,
                 activity=activity,
                 summary=summary,
-                location_hint=zone_hint or "鏡頭畫面",
+                location_hint=zone_hint,
             )
         event_id = self.storage.add_event(
             timestamp=now_ts,
             pet_type=pet_type,
-            zones=zone_names,
+            zones=[cam_name, *zone_names],
             activity=activity,
             summary=summary,
             posture=posture,
@@ -445,11 +568,9 @@ class LitePetMonitorBot:
 
         time_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M:%S")
         if is_anomaly:
-            title = f"🚨 <b>【異常警示】{html.escape(pet_type)}出現異常狀態！</b>"
-        elif zone_hint:
-            title = f"🐾 <b>偵測到【{html.escape(pet_type)}】於【{html.escape(zone_hint)}】活動</b>"
+            title = f"🚨 <b>【異常警示・{html.escape(cam_name)}】{html.escape(pet_type)}出現異常狀態！</b>"
         else:
-            title = f"🐾 <b>偵測到【{html.escape(pet_type)}】活動！</b>"
+            title = f"🐾 <b>偵測到【{html.escape(pet_type)}】於【{html.escape(zone_hint)}】活動</b>"
 
         mode_tag = f"🎞️ {len(frames)}連拍分析" if len(frames) > 1 else "📸 單張分析"
         lines = [title, f"🕒 時間：{time_str}　{mode_tag}"]
@@ -477,7 +598,7 @@ class LitePetMonitorBot:
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("🎬 立即錄短片", callback_data="rec_now"),
+                    InlineKeyboardButton("🎬 立即錄短片", callback_data=f"rec_cam:{cam.entry.key}"),
                     InlineKeyboardButton("🐾 寵物現況", callback_data="pet:status_now"),
                 ],
                 [
@@ -489,7 +610,7 @@ class LitePetMonitorBot:
 
         for cid in list(self.cfg.allowed_chat_ids):
             buf = io.BytesIO(image_bytes)
-            buf.name = f"pet_{event_id}.jpg"
+            buf.name = f"pet_{cam.entry.key}_{event_id}.jpg"
             try:
                 await self._app.bot.send_photo(
                     chat_id=cid,
@@ -502,21 +623,30 @@ class LitePetMonitorBot:
                 logger.exception("傳送截圖至 chat_id=%s 失敗", cid)
 
         if self.cfg.auto_record_clip or is_anomaly:
-            asyncio.create_task(self._record_and_send_clip(event_id, pet_type, zone_hint))
+            asyncio.create_task(
+                self._record_and_send_clip(event_id, pet_type, zone_hint, cam_key=cam.entry.key)
+            )
 
     async def _record_and_send_clip(
-        self, event_id: int | None, pet_type: str, zone_hint: str, target_chat_id: int | None = None
+        self,
+        event_id: int | None,
+        pet_type: str,
+        zone_hint: str,
+        target_chat_id: int | None = None,
+        cam_key: str | None = None,
     ) -> None:
-        if self._app is None or self._recording_lock.locked():
+        cam = self._get_cam(cam_key) or self._primary_cam()
+        if self._app is None or cam.recording_lock.locked():
             return
-        async with self._recording_lock:
+        async with cam.recording_lock:
             try:
-                clip_path = await self.media.record_clip(self.cfg.clip_duration_seconds)
+                clip_path = await cam.media.record_clip(self.cfg.clip_duration_seconds)
             except Exception as exc:
-                logger.warning("錄製短片失敗：%s", exc)
+                logger.warning("[%s] 錄製短片失敗：%s", cam.entry.name, exc)
                 if target_chat_id:
                     await self._app.bot.send_message(
-                        chat_id=target_chat_id, text=f"❌ 錄製短片失敗：{exc}"
+                        chat_id=target_chat_id,
+                        text=f"❌ 【{cam.entry.name}】錄製短片失敗：{exc}",
                     )
                 return
 
@@ -525,7 +655,8 @@ class LitePetMonitorBot:
 
             size = clip_path.stat().st_size
             recipients = [target_chat_id] if target_chat_id else list(self.cfg.allowed_chat_ids)
-            zone_label = f"（{html.escape(zone_hint)}）" if zone_hint else ""
+            label_text = zone_hint or cam.entry.name
+            zone_label = f"（{html.escape(label_text)}）" if label_text else ""
             caption = (
                 f"🎬 <b>{html.escape(pet_type)}短片</b>{zone_label}\n"
                 f"⏱ 長度：{self.cfg.clip_duration_seconds} 秒　💾 已存於 NAS：<code>{html.escape(clip_path.name)}</code>"
@@ -590,7 +721,7 @@ class LitePetMonitorBot:
                     continue
                 if not self.analyzer.enabled or not self._stream_connected:
                     continue
-                if self._analyzing or self._ptz_scan_lock.locked():
+                if any(c.analyzing for c in self._cams.values()) or self._ptz_scan_lock.locked():
                     continue
                 now = time.time()
                 if (now - self._last_checkin_ts) < interval_min * 60:
@@ -605,53 +736,81 @@ class LitePetMonitorBot:
     async def _perform_periodic_checkin(self) -> None:
         if self._app is None or not self.analyzer.enabled:
             return
-        try:
-            img = await self._capture_snapshot_resilient()
-        except Exception as exc:
-            logger.warning("定時巡檢截圖失敗：%s", exc)
-            return
-
-        vision = await self.analyzer.analyze(
-            [img],
-            zone_hint="定時在鏡巡檢（即使寵物靜止睡覺也請回報）",
-            pet_profiles=self.cfg.pet_profiles,
-        )
-        if vision is None:
-            return
-
-        # 嚴格防拍人保護：有人入鏡時不發照片也不追蹤人類
-        if self.cfg.ignore_when_person_present and vision.has_person:
-            logger.info("定時巡檢偵測到人類入鏡，依防拍人設定略過回報。")
-            return
-
+        cams_to_check = [c for c in self._cams.values() if c.stream_connected] or list(self._cams.values())
         now_ts = time.time()
-        self.presence.record_observation(
-            matched_pets=vision.matched_pets if vision.has_pet else [],
-            now_ts=now_ts,
-            mark_missing_out_of_view=True,
-            posture=vision.posture,
-            emotion=vision.emotion,
-            activity=vision.activity,
-            summary=vision.summary,
-            location_hint="正前方",
-        )
+        all_found_pets: set[str] = set()
+        checked_photos: list[tuple[_CameraRuntime, bytes, Any]] = []
+        anomalies: list[tuple[_CameraRuntime, bytes, Any]] = []
+        skipped_for_person = False
+        had_error = False
+
+        for cam in cams_to_check:
+            try:
+                img = await self._capture_snapshot_resilient(cam.entry.key)
+            except Exception as exc:
+                had_error = True
+                logger.warning("[%s] 定時巡檢截圖失敗：%s", cam.entry.name, exc)
+                continue
+
+            vision = await self.analyzer.analyze(
+                [img],
+                zone_hint=f"【{cam.entry.name}】定時在鏡巡檢（即使寵物靜止睡覺也請回報）",
+                pet_profiles=self.cfg.pet_profiles,
+            )
+            if vision is None:
+                had_error = True
+                continue
+
+            # 嚴格防拍人保護：有人入鏡時不發照片也不追蹤人類
+            if self.cfg.ignore_when_person_present and vision.has_person:
+                skipped_for_person = True
+                logger.info("[%s] 定時巡檢偵測到人類入鏡，依防拍人設定略過回報。", cam.entry.name)
+                continue
+
+            checked_photos.append((cam, img, vision))
+            if vision.has_pet and vision.matched_pets:
+                all_found_pets.update(vision.matched_pets)
+                self.presence.record_observation(
+                    matched_pets=vision.matched_pets,
+                    now_ts=now_ts,
+                    mark_missing_out_of_view=False,
+                    posture=vision.posture,
+                    emotion=vision.emotion,
+                    activity=vision.activity,
+                    summary=vision.summary,
+                    location_hint=cam.entry.name,
+                )
+            if vision.has_pet and vision.is_anomaly:
+                anomalies.append((cam, img, vision))
+
+        if not checked_photos:
+            return
+
+        # 彙整完所有鏡頭後，才將完全不在任何鏡頭內的寵物標記為離鏡
+        if not skipped_for_person and not had_error:
+            self.presence.record_observation(
+                matched_pets=sorted(all_found_pets),
+                now_ts=now_ts,
+                mark_missing_out_of_view=True,
+            )
 
         # 若定時巡檢發現異常（例如咬家具／不適），立即警示（不受靜音限制）
-        if vision.has_pet and vision.is_anomaly:
-            caption = (
-                f"🚨 <b>【巡檢異常警示】{html.escape(vision.pet_type)}</b>\n"
-                f"• 狀態：{html.escape(vision.posture or '異常')}／{html.escape(vision.emotion or '異常')}\n"
-                f"• 原因：<b>{html.escape(vision.anomaly_reason or vision.summary)}</b>"
-            )
-            for cid in list(self.cfg.allowed_chat_ids):
-                buf = io.BytesIO(img)
-                buf.name = "checkin_anomaly.jpg"
-                try:
-                    await self._app.bot.send_photo(
-                        chat_id=cid, photo=buf, caption=caption, parse_mode=ParseMode.HTML
-                    )
-                except Exception:
-                    pass
+        if anomalies:
+            for cam, img, vision in anomalies:
+                caption = (
+                    f"🚨 <b>【巡檢異常警示・{html.escape(cam.entry.name)}】{html.escape(vision.pet_type)}</b>\n"
+                    f"• 狀態：{html.escape(vision.posture or '異常')}／{html.escape(vision.emotion or '異常')}\n"
+                    f"• 原因：<b>{html.escape(vision.anomaly_reason or vision.summary)}</b>"
+                )
+                for cid in list(self.cfg.allowed_chat_ids):
+                    buf = io.BytesIO(img)
+                    buf.name = f"checkin_anomaly_{cam.entry.key}.jpg"
+                    try:
+                        await self._app.bot.send_photo(
+                            chat_id=cid, photo=buf, caption=caption, parse_mode=ParseMode.HTML
+                        )
+                    except Exception:
+                        pass
             return
 
         if self.is_muted():
@@ -670,7 +829,7 @@ class LitePetMonitorBot:
             ]
         )
 
-        # 1. 檢查是否有寵物離鏡超過門檻時間
+        # 1. 檢查是否有寵物離鏡超過門檻時間（跨全部鏡頭彙整後才提醒）
         oov_alerts = self.presence.find_out_of_view_alerts(
             now_ts=now_ts,
             threshold_minutes=self.cfg.out_of_view_alert_minutes,
@@ -680,14 +839,16 @@ class LitePetMonitorBot:
             max_mins = max(m for _, m in oov_alerts)
             self.presence.mark_alerted([p.name for p, _ in oov_alerts])
             presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
+            cam_count_note = f"（已檢查 {len(checked_photos)} 台鏡頭）" if len(self._cams) > 1 else ""
             caption = (
-                f"👀 <b>【離鏡提醒】超過 {max_mins} 分鐘未在鏡頭內看到【{html.escape(missing_names)}】</b>\n\n"
+                f"👀 <b>【離鏡提醒】超過 {max_mins} 分鐘未在鏡頭內看到【{html.escape(missing_names)}】</b>{cam_count_note}\n\n"
                 f"{presence_html}\n\n"
                 "💡 可點下方「🔍 左右掃描找狗狗」讓鏡頭左右找看看！"
             )
+            rep_cam, rep_img, _ = checked_photos[0]
             for cid in list(self.cfg.allowed_chat_ids):
-                buf = io.BytesIO(img)
-                buf.name = "checkin_oov.jpg"
+                buf = io.BytesIO(rep_img)
+                buf.name = f"checkin_oov_{rep_cam.entry.key}.jpg"
                 try:
                     await self._app.bot.send_photo(
                         chat_id=cid,
@@ -700,78 +861,102 @@ class LitePetMonitorBot:
                     logger.exception("傳送離鏡提醒失敗")
             return
 
-        # 2. 若使用者開啟「定時平安報」，主動回傳目前在鏡狀態照片
+        # 2. 若使用者開啟「定時平安報」，主動回傳目前所有鏡頭在鏡狀態照片
         if self.cfg.checkin_send_periodic_photo:
             t_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M")
             presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
-            extra = (
-                f"\n🤖 AI 觀察：{html.escape(vision.summary)}"
-                if vision.has_pet and vision.summary
-                else ""
-            )
-            caption = (
-                f"📋 <b>定時在鏡平安巡檢（{t_str}）</b>\n\n"
-                f"{presence_html}{extra}"
-            )
-            for cid in list(self.cfg.allowed_chat_ids):
-                buf = io.BytesIO(img)
-                buf.name = "checkin_report.jpg"
-                try:
-                    await self._app.bot.send_photo(
-                        chat_id=cid,
-                        photo=buf,
-                        caption=caption,
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=kb,
+            for idx, (cam, img, vision) in enumerate(checked_photos):
+                is_last = idx == len(checked_photos) - 1
+                extra = (
+                    f"\n🤖 【{html.escape(cam.entry.name)}】觀察：{html.escape(vision.summary)}"
+                    if vision.has_pet and vision.summary
+                    else f"\n👀 【{html.escape(cam.entry.name)}】目前未看到目標寵物"
+                )
+                if is_last:
+                    caption = (
+                        f"📋 <b>定時在鏡平安巡檢（{t_str}）</b>\n"
+                        f"{extra.lstrip()}\n\n"
+                        f"{presence_html}"
                     )
-                except Exception:
-                    logger.exception("傳送定時平安報失敗")
+                else:
+                    caption = f"📋 <b>【{html.escape(cam.entry.name)}】巡檢畫面（{t_str}）</b>{extra}"
+                for cid in list(self.cfg.allowed_chat_ids):
+                    buf = io.BytesIO(img)
+                    buf.name = f"checkin_report_{cam.entry.key}.jpg"
+                    try:
+                        await self._app.bot.send_photo(
+                            chat_id=cid,
+                            photo=buf,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=kb if is_last else None,
+                        )
+                    except Exception:
+                        logger.exception("傳送定時平安報失敗")
 
     async def _send_live_pet_status(self, chat_id: int) -> None:
         if self._app is None:
             return
-        try:
-            img = await self._capture_snapshot_resilient()
-        except Exception as exc:
+        cams = list(self._cams.values())
+        now_ts = time.time()
+        results: list[tuple[_CameraRuntime, bytes, Any, str]] = []
+        errors: list[str] = []
+        all_found_pets: set[str] = set()
+        any_analyzed = False
+        all_analyzed_ok = True
+
+        for cam in cams:
+            try:
+                img = await self._capture_snapshot_resilient(cam.entry.key)
+            except Exception as exc:
+                errors.append(f"• 【{html.escape(cam.entry.name)}】無法擷取：{html.escape(str(exc))}")
+                all_analyzed_ok = False
+                continue
+
+            vision = None
+            err_msg = ""
+            if self.analyzer.enabled:
+                vision = await self.analyzer.analyze(
+                    [img],
+                    zone_hint=f"【{cam.entry.name}】主人主動查詢即時在鏡狀態（即使靜止睡覺也請完整辨識）",
+                    pet_profiles=self.cfg.pet_profiles,
+                )
+                if vision is not None:
+                    any_analyzed = True
+                    if vision.has_pet and vision.matched_pets:
+                        all_found_pets.update(vision.matched_pets)
+                        self.presence.record_observation(
+                            matched_pets=vision.matched_pets,
+                            now_ts=now_ts,
+                            mark_missing_out_of_view=False,
+                            posture=vision.posture,
+                            emotion=vision.emotion,
+                            activity=vision.activity,
+                            summary=vision.summary,
+                            location_hint=cam.entry.name,
+                        )
+                else:
+                    all_analyzed_ok = False
+                    err_msg = self.analyzer.last_error or "未知錯誤"
+            results.append((cam, img, vision, err_msg))
+
+        if any_analyzed and all_analyzed_ok:
+            self.presence.record_observation(
+                matched_pets=sorted(all_found_pets),
+                now_ts=now_ts,
+                mark_missing_out_of_view=True,
+            )
+
+        if not results:
             await self._app.bot.send_message(
                 chat_id=chat_id,
-                text=f"❌ 無法擷取即時畫面：{exc}",
+                text="❌ <b>所有攝影機目前都無法擷取即時畫面</b>\n" + "\n".join(errors),
+                parse_mode=ParseMode.HTML,
             )
             return
 
-        now_ts = time.time()
-        vision = None
-        if self.analyzer.enabled:
-            vision = await self.analyzer.analyze(
-                [img],
-                zone_hint="主人主動查詢即時在鏡狀態（即使靜止睡覺也請完整辨識）",
-                pet_profiles=self.cfg.pet_profiles,
-            )
-            if vision is not None:
-                self.presence.record_observation(
-                    matched_pets=vision.matched_pets if vision.has_pet else [],
-                    now_ts=now_ts,
-                    mark_missing_out_of_view=True,
-                    posture=vision.posture,
-                    emotion=vision.emotion,
-                    activity=vision.activity,
-                    summary=vision.summary,
-                    location_hint="正前方",
-                )
-
         t_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M:%S")
         presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
-        lines = [f"🐾 <b>寵物即時在鏡狀態（{t_str}）</b>", "", presence_html]
-        if vision is None and self.analyzer.enabled:
-            err = self.analyzer.last_error or "未知錯誤"
-            lines.append(f"\n⚠️ AI 辨識暫時失敗：<code>{html.escape(err)}</code>")
-        elif vision is not None:
-            if vision.has_pet and (vision.activity or vision.summary):
-                desc = " — ".join(p for p in [vision.activity, vision.summary] if p)
-                lines.append(f"\n🤖 即時觀察：{html.escape(desc)}")
-            elif not vision.has_pet:
-                lines.append("\n👀 目前正前方鏡頭未看到目標寵物，可點下方「🔍 左右掃描找狗狗」！")
-
         kb = InlineKeyboardMarkup(
             [
                 [
@@ -784,15 +969,38 @@ class LitePetMonitorBot:
                 ],
             ]
         )
-        buf = io.BytesIO(img)
-        buf.name = "pet_where.jpg"
-        await self._app.bot.send_photo(
-            chat_id=chat_id,
-            photo=buf,
-            caption="\n".join(lines),
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
+
+        for idx, (cam, img, vision, err_msg) in enumerate(results):
+            is_last = idx == len(results) - 1
+            lines = [f"🐾 <b>【{html.escape(cam.entry.name)}】即時畫面（{t_str}）</b>"]
+            if err_msg:
+                lines.append(f"⚠️ AI 辨識暫時失敗：<code>{html.escape(err_msg)}</code>")
+            elif vision is not None:
+                if vision.has_pet and (vision.activity or vision.summary):
+                    desc = " — ".join(p for p in [vision.activity, vision.summary] if p)
+                    lines.append(f"🤖 即時觀察：{html.escape(desc)}")
+                elif not vision.has_pet:
+                    lines.append("👀 此鏡頭目前正前方未看到目標寵物")
+            if is_last:
+                lines.append("")
+                lines.append("<b>🐾 全部鏡頭在鏡總覽：</b>")
+                lines.append(presence_html)
+                if errors:
+                    lines.append("")
+                    lines.append("⚠️ <b>離線／失敗鏡頭：</b>")
+                    lines.extend(errors)
+                if not all_found_pets and any_analyzed:
+                    lines.append("\n💡 可點下方「🔍 左右掃描找狗狗」讓全部鏡頭左右找看看！")
+
+            buf = io.BytesIO(img)
+            buf.name = f"pet_where_{cam.entry.key}.jpg"
+            await self._app.bot.send_photo(
+                chat_id=chat_id,
+                photo=buf,
+                caption="\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb if is_last else None,
+            )
 
     async def _run_ptz_find_pets(self, chat_id: int) -> None:
         if self._app is None:
@@ -802,21 +1010,25 @@ class LitePetMonitorBot:
             return
 
         async with self._ptz_scan_lock:
+            cams = list(self._cams.values())
+            cam_names_str = "、".join(c.entry.name for c in cams)
             status_msg = await self._app.bot.send_message(
                 chat_id=chat_id,
-                text="🔍 <b>正在啟動鏡頭找狗狗...</b>\n將依序查看：正前方 → 左側 → 右側，完成後自動轉回原位（只找寵物、不拍人）。",
+                text=(
+                    f"🔍 <b>正在啟動 {len(cams)} 台鏡頭找狗狗（{html.escape(cam_names_str)}）...</b>\n"
+                    "將依序查看各鏡頭：正前方 → 左側 → 右側，找到全部狗狗就提前結束並自動回正（只找寵物、不拍人）。"
+                ),
                 parse_mode=ParseMode.HTML,
             )
 
             target_pets = set(self.cfg.pet_profiles.keys())
             found_photos: list[tuple[str, bytes, Any]] = []
             found_names: set[str] = set()
-            panned_left = False
-            panned_right = False
 
-            async def _check_angle(angle_label: str) -> bool:
+            async def _check_angle(cam: _CameraRuntime, angle_short: str) -> bool:
+                angle_label = f"{cam.entry.name}・{angle_short}"
                 try:
-                    img = await self._capture_snapshot_resilient()
+                    img = await self._capture_snapshot_resilient(cam.entry.key)
                 except Exception as exc:
                     logger.warning("找狗掃描 [%s] 截圖失敗：%s", angle_label, exc)
                     return False
@@ -828,6 +1040,9 @@ class LitePetMonitorBot:
                     pet_profiles=self.cfg.pet_profiles,
                 )
                 if vision is None:
+                    return False
+                if self.cfg.ignore_when_person_present and vision.has_person:
+                    logger.info("找狗掃描 [%s] 偵測到人類入鏡，依防拍人設定略過。", angle_label)
                     return False
                 if vision.has_pet and vision.matched_pets:
                     now_ts = time.time()
@@ -846,43 +1061,41 @@ class LitePetMonitorBot:
                     return True
                 return False
 
-            try:
-                # 1. 先看正前方，若所有目標寵物都在正前方就不必轉馬達
-                await _check_angle("正前方")
-                if not target_pets or not target_pets.issubset(found_names):
-                    # 2. 往左轉看左側
-                    if await self.ptz.move_step(-0.6, 0.0, duration=0.85):
-                        panned_left = True
-                        await asyncio.sleep(1.2)
-                        await _check_angle("左側")
+            for cam in cams:
+                if target_pets and target_pets.issubset(found_names):
+                    break
+                panned_left = False
+                panned_right = False
+                try:
+                    # 1. 先看此台正前方，若所有目標寵物都已找到就不必轉馬達
+                    await _check_angle(cam, "正前方")
+                    if not target_pets or not target_pets.issubset(found_names):
+                        # 2. 往左轉看左側
+                        if await cam.ptz.move_step(-0.6, 0.0, duration=0.85):
+                            panned_left = True
+                            await asyncio.sleep(1.2)
+                            await _check_angle(cam, "左側")
 
-                if panned_left and (not target_pets or not target_pets.issubset(found_names)):
-                    # 3. 從左側往右轉越過中間看右側
-                    if await self.ptz.move_step(0.6, 0.0, duration=1.70):
-                        panned_right = True
-                        await asyncio.sleep(1.2)
-                        await _check_angle("右側")
-            finally:
-                # 自動把鏡頭轉回原本正前方位置
-                if panned_right:
-                    await self.ptz.move_step(-0.6, 0.0, duration=0.85)
-                elif panned_left:
-                    await self.ptz.move_step(0.6, 0.0, duration=0.85)
+                    if panned_left and (not target_pets or not target_pets.issubset(found_names)):
+                        # 3. 從左側往右轉越過中間看右側
+                        if await cam.ptz.move_step(0.6, 0.0, duration=1.70):
+                            panned_right = True
+                            await asyncio.sleep(1.2)
+                            await _check_angle(cam, "右側")
+                finally:
+                    # 自動把該台鏡頭轉回原本正前方位置
+                    if panned_right:
+                        await cam.ptz.move_step(-0.6, 0.0, duration=0.85)
+                    elif panned_left:
+                        await cam.ptz.move_step(0.6, 0.0, duration=0.85)
 
             now_ts = time.time()
             # 標記本次掃描完全沒看到的目標寵物為離鏡
-            if found_names:
-                self.presence.record_observation(
-                    matched_pets=sorted(found_names),
-                    now_ts=now_ts,
-                    mark_missing_out_of_view=True,
-                )
-            else:
-                self.presence.record_observation(
-                    matched_pets=[],
-                    now_ts=now_ts,
-                    mark_missing_out_of_view=True,
-                )
+            self.presence.record_observation(
+                matched_pets=sorted(found_names),
+                now_ts=now_ts,
+                mark_missing_out_of_view=True,
+            )
 
             presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
             kb = InlineKeyboardMarkup(
@@ -903,8 +1116,8 @@ class LitePetMonitorBot:
                 await self._app.bot.send_message(
                     chat_id=chat_id,
                     text=(
-                        "👀 <b>左右環景掃描完成（已回正）</b>\n"
-                        "正前方、左側、右側目前都沒有看到目標寵物，可能躲在家具後方或鏡頭死角。\n\n"
+                        f"👀 <b>{len(cams)} 台鏡頭左右環景掃描完成（已全部回正）</b>\n"
+                        "目前各角度都沒有看到目標寵物，可能躲在家具後方或鏡頭死角。\n\n"
                         f"{presence_html}"
                     ),
                     parse_mode=ParseMode.HTML,
@@ -1026,11 +1239,13 @@ class LitePetMonitorBot:
         pets_desc = "、".join(
             f"{k}（{v}）" for k, v in c.pet_profiles.items()
         ) if c.pet_profiles else "不限寵物"
+        cams_desc = "、".join(f"{cam.entry.name}({cam.media.current_ip})" for cam in self._cams.values())
         checkin_desc = f"每 <b>{c.checkin_interval_minutes} 分鐘</b>" if c.checkin_interval_minutes > 0 else "⚪ 關閉"
         oov_desc = f"超過 <b>{c.out_of_view_alert_minutes} 分鐘</b>提醒" if c.out_of_view_alert_minutes > 0 else "⚪ 關閉"
         text = (
             "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
             "（所有調整皆立即生效並永久保存於 NAS）\n\n"
+            f"• 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_desc)}）\n"
             f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
             f"• 防拍人保護：{person_desc}\n"
             f"• 定時在鏡巡檢：{checkin_desc}（平安照片：{'開' if c.checkin_send_periodic_photo else '關'}）\n"
@@ -1043,7 +1258,8 @@ class LitePetMonitorBot:
             f"• Gemini 行為判讀：{ai_desc}\n"
             f"• 每日定時日報：{c.daily_report_time or '關閉'}\n"
             f"• 授權 iPhone / 群組數：<b>{len(c.allowed_chat_ids)}</b>\n\n"
-            "💡 更改鎖定狗狗名稱：<code>/setpets Natasha:白色毛色的狗狗,Wanda:黃色或米黃色毛色的狗狗</code>"
+            "💡 新增攝影機：<code>/addcam 房間 192.168.0.XX</code>　管理：<code>/cams</code>\n"
+            "💡 更改狗狗名稱：<code>/setpets Natasha:白色毛色的狗狗,Wanda:黃色或米黃色毛色的狗狗</code>"
         )
         kb = InlineKeyboardMarkup(
             [
@@ -1084,6 +1300,7 @@ class LitePetMonitorBot:
                     InlineKeyboardButton("🎞️ 短片秒數", callback_data="cfg:menu_len"),
                 ],
                 [
+                    InlineKeyboardButton(f"📷 攝影機管理（{len(self._cams)}台）", callback_data="cams:list"),
                     InlineKeyboardButton("🔄 GitHub 線上更新", callback_data="upd:check"),
                 ],
             ]
@@ -1127,8 +1344,10 @@ class LitePetMonitorBot:
     @_authorized_only
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "寵物"
+        cams_str = "、".join(c.entry.name for c in self._cams.values())
         text = (
             "🐾 <b>Tapo × QNAP TS-131P 寵物監控已就緒</b>\n"
+            f"📷 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_str)}）\n"
             f"🎯 目前鎖定辨識：<b>{html.escape(pets_str)}</b>\n\n"
             "👇 直接點選下方 <b>ICON 快捷選單</b> 就能隨時查在鏡現況、掃描找狗狗、看即時畫面、調設定與更新！"
         )
@@ -1163,19 +1382,31 @@ class LitePetMonitorBot:
         elif label == "📸 即時畫面":
             await self._send_snap(chat_id)
         elif label == "🎬 錄製短片":
-            kb = InlineKeyboardMarkup(
-                [
+            rows: list[list[InlineKeyboardButton]] = []
+            if len(self._cams) > 1:
+                for cam in self._cams.values():
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                f"🎥 錄製【{cam.entry.name}】{self.cfg.clip_duration_seconds} 秒短片",
+                                callback_data=f"rec_cam:{cam.entry.key}",
+                            )
+                        ]
+                    )
+            else:
+                rows.append(
                     [
                         InlineKeyboardButton(
                             f"🎥 立即錄 {self.cfg.clip_duration_seconds} 秒新短片",
                             callback_data="rec_now",
                         )
-                    ],
-                    [InlineKeyboardButton("📂 重看最近一次短片", callback_data="last_clip")],
-                ]
-            )
+                    ]
+                )
+            rows.append([InlineKeyboardButton("📂 重看最近一次短片", callback_data="last_clip")])
             await update.message.reply_text(
-                "🎬 <b>選擇短片操作</b>", parse_mode=ParseMode.HTML, reply_markup=kb
+                "🎬 <b>選擇短片操作</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
             )
         elif label == "🕹️ 轉動鏡頭":
             await self.cmd_ptz(update, context)
@@ -1212,33 +1443,73 @@ class LitePetMonitorBot:
 
     @_authorized_only
     async def cmd_snap(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await self._send_snap(update.effective_chat.id)  # type: ignore[union-attr]
+        chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        if context.args:
+            q = context.args[0].strip()
+            cam = self._get_cam(q)
+            if cam is None:
+                if update.message:
+                    await update.message.reply_text(
+                        f"❌ 找不到攝影機「{html.escape(q)}」，請輸入 /cams 查看名單。",
+                        parse_mode=ParseMode.HTML,
+                    )
+                return
+            await self._send_snap(chat_id, cam_key=cam.entry.key)
+            return
+        await self._send_snap(chat_id)
 
-    async def _send_snap(self, chat_id: int) -> None:
+    async def _send_snap(self, chat_id: int, cam_key: str | None = None) -> None:
         if self._app is None:
             return
-        try:
-            img = await self._capture_snapshot_resilient()
-            buf = io.BytesIO(img)
-            buf.name = "tapo_live.jpg"
-            await self._app.bot.send_photo(chat_id=chat_id, photo=buf, caption="📸 Tapo 即時畫面")
-        except Exception as exc:
-            await self._app.bot.send_message(chat_id=chat_id, text=f"❌ 擷取即時畫面失敗：{exc}")
+        if cam_key:
+            cam = self._get_cam(cam_key)
+            targets = [cam] if cam is not None else [self._primary_cam()]
+        else:
+            targets = list(self._cams.values())
+
+        for cam in targets:
+            try:
+                img = await self._capture_snapshot_resilient(cam.entry.key)
+                buf = io.BytesIO(img)
+                buf.name = f"tapo_live_{cam.entry.key}.jpg"
+                await self._app.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=buf,
+                    caption=f"📸 【{cam.entry.name}】Tapo 即時畫面",
+                )
+            except Exception as exc:
+                await self._app.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ 【{cam.entry.name}】擷取即時畫面失敗：{exc}",
+                )
 
     @_authorized_only
     async def cmd_clip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         if context.args and context.args[0].lower() == "now":
-            await self._app.bot.send_message(chat_id=chat_id, text="🎬 正在錄製最新短片，請稍候...")  # type: ignore[union-attr]
-            asyncio.create_task(self._record_and_send_clip(None, "手動錄製", "", target_chat_id=chat_id))
+            cam = self._get_cam(context.args[1]) if len(context.args) > 1 else self._primary_cam()
+            if cam is None:
+                await self._app.bot.send_message(chat_id=chat_id, text="❌ 找不到指定攝影機，請輸入 /cams 查看名單。")  # type: ignore[union-attr]
+                return
+            await self._app.bot.send_message(chat_id=chat_id, text=f"🎬 正在錄製【{cam.entry.name}】最新短片，請稍候...")  # type: ignore[union-attr]
+            asyncio.create_task(
+                self._record_and_send_clip(
+                    None, "手動錄製", cam.entry.name, target_chat_id=chat_id, cam_key=cam.entry.key
+                )
+            )
             return
         latest = self.storage.get_latest_clip()
         if not latest or not Path(latest.clip_path).exists():
+            cam = self._primary_cam()
             await self._app.bot.send_message(  # type: ignore[union-attr]
                 chat_id=chat_id,
-                text="📭 尚無已存短片，正在為你即時錄製一段新短片...",
+                text=f"📭 尚無已存短片，正在為你即時錄製一段【{cam.entry.name}】新短片...",
             )
-            asyncio.create_task(self._record_and_send_clip(None, "手動錄製", "", target_chat_id=chat_id))
+            asyncio.create_task(
+                self._record_and_send_clip(
+                    None, "手動錄製", cam.entry.name, target_chat_id=chat_id, cam_key=cam.entry.key
+                )
+            )
             return
         p = Path(latest.clip_path)
         buf = io.BytesIO(p.read_bytes())
@@ -1260,25 +1531,52 @@ class LitePetMonitorBot:
 
     @_authorized_only
     async def cmd_ptz(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.message:
-            await update.message.reply_text(
-                "🕹️ <b>Tapo 雲台旋轉控制（直連 ONVIF）</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._ptz_kb(),
-            )
+        if not update.message:
+            return
+        cam = self._get_cam(context.args[0]) if context.args else self._primary_cam()
+        if cam is None:
+            await update.message.reply_text("❌ 找不到指定攝影機，請輸入 /cams 查看名單。")
+            return
+        await update.message.reply_text(
+            self._ptz_header(cam),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._ptz_kb(cam.entry.key),
+        )
 
-    def _ptz_kb(self) -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(
+    def _ptz_header(self, cam: _CameraRuntime) -> str:
+        if len(self._cams) > 1:
+            return (
+                f"🕹️ <b>Tapo 雲台旋轉控制（直連 ONVIF）</b>\n"
+                f"目前控制：<b>【{html.escape(cam.entry.name)}】</b>（<code>{html.escape(cam.media.current_ip)}</code>）"
+            )
+        return f"🕹️ <b>Tapo 雲台旋轉控制（【{html.escape(cam.entry.name)}】直連 ONVIF）</b>"
+
+    def _ptz_kb(self, selected_key: str | None = None) -> InlineKeyboardMarkup:
+        cam = self._get_cam(selected_key) or self._primary_cam()
+        key = cam.entry.key
+        rows: list[list[InlineKeyboardButton]] = []
+        if len(self._cams) > 1:
+            cam_buttons = [
+                InlineKeyboardButton(
+                    f"{'✅ ' if k == key else '📷 '}{c.entry.name}",
+                    callback_data=f"ptz_sel:{k}",
+                )
+                for k, c in self._cams.items()
+            ]
+            for i in range(0, len(cam_buttons), 3):
+                rows.append(cam_buttons[i : i + 3])
+        rows.extend(
             [
-                [InlineKeyboardButton("⬆️ 上", callback_data="ptz:0:0.5")],
+                [InlineKeyboardButton("⬆️ 上", callback_data=f"ptz_cam:{key}:0:0.5")],
                 [
-                    InlineKeyboardButton("⬅️ 左", callback_data="ptz:-0.5:0"),
-                    InlineKeyboardButton("📸 拍一張", callback_data="snap"),
-                    InlineKeyboardButton("➡️ 右", callback_data="ptz:0.5:0"),
+                    InlineKeyboardButton("⬅️ 左", callback_data=f"ptz_cam:{key}:-0.5:0"),
+                    InlineKeyboardButton("📸 拍一張", callback_data=f"snap_cam:{key}"),
+                    InlineKeyboardButton("➡️ 右", callback_data=f"ptz_cam:{key}:0.5:0"),
                 ],
-                [InlineKeyboardButton("⬇️ 下", callback_data="ptz:0:-0.5")],
+                [InlineKeyboardButton("⬇️ 下", callback_data=f"ptz_cam:{key}:0:-0.5")],
             ]
         )
+        return InlineKeyboardMarkup(rows)
 
     @_authorized_only
     async def cmd_mute(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1474,30 +1772,217 @@ class LitePetMonitorBot:
         self.store.save()
         await update.effective_chat.send_message("✅ 已更新 Gemini API Key 並啟用純寵物偵測與行為辨識（原訊息已自動刪除保護）。")  # type: ignore[union-attr]
 
+    def _render_cameras(self) -> tuple[str, InlineKeyboardMarkup]:
+        now_ts = time.time()
+        lines = [f"📷 <b>已設定的 Tapo 攝影機清單（共 {len(self._cams)} 台）</b>", ""]
+        for key, cam in self._cams.items():
+            if cam.stream_connected and cam.last_frame_ts > 0:
+                age = max(0, int(now_ts - cam.last_frame_ts))
+                state_str = f"🟢 作動中（{cam.frames_received:,} 幀，{age} 秒前）"
+            elif cam.stream_connected:
+                state_str = "🟢 連線正常"
+            else:
+                state_str = "🟡 連線中 / 重連中"
+            acct_str = "獨立帳密" if cam.entry.user else "共用主帳密"
+            lines.append(
+                f"• <b>{html.escape(cam.entry.name)}</b>（<code>{html.escape(key)}</code>）\n"
+                f"  IP：<code>{html.escape(cam.media.current_ip)}</code> ｜ {acct_str} ｜ {state_str}"
+            )
+        lines.extend(
+            [
+                "",
+                "<b>⚡ 免進 NAS 直接管理指令：</b>",
+                "• 新增攝影機：<code>/addcam 房間 192.168.0.XX</code>",
+                "  （若帳密不同：<code>/addcam 房間 192.168.0.XX 帳號 密碼</code>）",
+                "• 更改名稱：<code>/renamecam cam1 客廳</code>",
+                "• 修改 IP：<code>/setip 房間 192.168.0.YY</code>",
+                "• 移除攝影機：<code>/delcam 房間</code>",
+            ]
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📸 全部拍一張", callback_data="snap"),
+                    InlineKeyboardButton("🕹️ 轉動鏡頭", callback_data="ptz_menu"),
+                ],
+                [
+                    InlineKeyboardButton("🔄 重新整理", callback_data="cams:list"),
+                    InlineKeyboardButton("⬅️ 返回設定", callback_data="cfg:main"),
+                ],
+            ]
+        )
+        return "\n".join(lines), kb
+
+    @_authorized_only
+    async def cmd_cams(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        text, kb = self._render_cameras()
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    @_authorized_only
+    async def cmd_addcam(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.effective_chat:
+            return
+        chat = update.effective_chat
+        if len(context.args) < 2:
+            await update.message.reply_text(
+                "📷 <b>新增或更新 Tapo 攝影機</b>\n"
+                "• 共用帳密：<code>/addcam 房間 192.168.0.36</code>\n"
+                "• 獨立帳密：<code>/addcam 房間 192.168.0.36 帳號 密碼</code>\n"
+                "（新增後會立即啟動背景純寵物監控並永久保存於 NAS）",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        name = context.args[0].strip()
+        ip = context.args[1].strip()
+        user = context.args[2].strip() if len(context.args) >= 4 else ""
+        password = context.args[3].strip() if len(context.args) >= 4 else ""
+        if password:
+            try:
+                await update.message.delete()
+            except Exception:
+                pass
+
+        if not IPV4_PATTERN.match(ip):
+            await chat.send_message(
+                "❌ IP 格式不正確，範例：<code>/addcam 房間 192.168.0.36</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        existed = self.store.find_camera(name) is not None
+        entry = self.store.upsert_camera(name=name, ip=ip, user=user, password=password)
+        if entry.key in self._cams:
+            cam = self._cams[entry.key]
+            cam.entry = entry
+            cam.media.camera = entry
+            cam.ptz.camera = entry
+            self._restart_camera_stream(cam)
+        else:
+            cam = self._build_camera_runtime(entry)
+            self._cams[entry.key] = cam
+            self._start_camera_monitor(entry.key)
+
+        ok, err = await cam.media.check_rtsp_port(timeout=3.0)
+        status_note = (
+            "🟢 554 埠連線測試成功，已立即開始 1-FPS 背景純寵物監控！"
+            if ok
+            else f"⚠️ 已儲存並啟動重連，但 554 埠暫時連不上：{err}"
+        )
+        pwd_note = "\n🔒（含獨立密碼的原訊息已自動刪除保護）" if password else ""
+        action_word = "更新" if existed else "新增"
+        await chat.send_message(
+            f"✅ 已{action_word}攝影機 <b>【{html.escape(entry.name)}】</b>（<code>{html.escape(entry.key)}</code> / <code>{html.escape(entry.ip)}</code>）\n"
+            f"{html.escape(status_note)}{pwd_note}\n\n"
+            f"📷 目前共有 <b>{len(self._cams)} 台</b>攝影機同時監控中，輸入 /snap 可立即一次看全部畫面！",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
+    async def cmd_renamecam(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        if len(context.args) < 2:
+            await update.message.reply_text(
+                "用法：<code>/renamecam 舊名稱或key 新名稱</code>\n範例：<code>/renamecam cam1 客廳</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        old_q = context.args[0].strip()
+        new_name = context.args[1].strip()
+        entry = self.store.rename_camera(old_q, new_name)
+        if entry is None:
+            await update.message.reply_text(
+                f"❌ 找不到攝影機「{html.escape(old_q)}」，請輸入 /cams 查看名單。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if entry.key in self._cams:
+            self._cams[entry.key].entry = entry
+            self._cams[entry.key].media.camera = entry
+            self._cams[entry.key].ptz.camera = entry
+        await update.message.reply_text(
+            f"✅ 已將 <code>{html.escape(entry.key)}</code> 改名為 <b>【{html.escape(entry.name)}】</b>！",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @_authorized_only
+    async def cmd_delcam(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        if not context.args:
+            await update.message.reply_text(
+                "用法：<code>/delcam 名稱或key</code>\n範例：<code>/delcam 房間</code>（至少會保留 1 台攝影機）",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if len(self._cams) <= 1:
+            await update.message.reply_text("⚠️ 至少需保留 1 台攝影機，無法刪除最後一台。")
+            return
+        q = context.args[0].strip()
+        removed = self.store.remove_camera(q)
+        if removed is None:
+            await update.message.reply_text(
+                f"❌ 找不到攝影機「{html.escape(q)}」，請輸入 /cams 查看名單。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        self._stop_camera_monitor(removed.key)
+        self._cams.pop(removed.key, None)
+        await update.message.reply_text(
+            f"✅ 已停止監控並移除攝影機 <b>【{html.escape(removed.name)}】</b>（<code>{html.escape(removed.key)}</code>）。",
+            parse_mode=ParseMode.HTML,
+        )
+
     @_authorized_only
     async def cmd_setip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
         if not context.args:
+            cam_lines = "\n".join(
+                f"• <b>{html.escape(c.entry.name)}</b>（<code>{html.escape(k)}</code>）：<code>{html.escape(c.media.current_ip)}</code>"
+                for k, c in self._cams.items()
+            )
             await update.message.reply_text(
-                f"📡 目前 Tapo 位址：<code>{html.escape(self._active_tapo_ip())}</code>\n"
-                "用法：<code>/setip 192.168.0.35</code>（免進 NAS 直接更換 Tapo 區網 IP 並立即重連）",
+                f"📡 <b>目前攝影機位址：</b>\n{cam_lines}\n\n"
+                "用法：\n"
+                "• 改主鏡頭：<code>/setip 192.168.0.35</code>\n"
+                "• 改指定鏡頭：<code>/setip 房間 192.168.0.36</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
-        new_ip = context.args[0].strip()
-        if not re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", new_ip):
-            await update.message.reply_text("❌ IP 格式不正確，範例：<code>/setip 192.168.0.35</code>", parse_mode=ParseMode.HTML)
+
+        if len(context.args) == 1:
+            cam = self._primary_cam()
+            new_ip = context.args[0].strip()
+        else:
+            cam = self._get_cam(context.args[0].strip())
+            new_ip = context.args[1].strip()
+            if cam is None:
+                await update.message.reply_text(
+                    f"❌ 找不到攝影機「{html.escape(context.args[0])}」，請輸入 /cams 查看名單。",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+        if not IPV4_PATTERN.match(new_ip):
+            await update.message.reply_text(
+                "❌ IP 格式不正確，範例：<code>/setip 192.168.0.35</code> 或 <code>/setip 房間 192.168.0.36</code>",
+                parse_mode=ParseMode.HTML,
+            )
             return
-        self.cfg.tapo_ip = new_ip
-        self.store.save()
-        proc = self._monitor_proc
-        if proc is not None and proc.returncode is None:
-            proc.kill()
-        ok, err = await self.media.check_rtsp_port(timeout=3.0)
+
+        entry = self.store.upsert_camera(name=cam.entry.name, ip=new_ip, key=cam.entry.key)
+        cam.entry = entry
+        cam.media.camera = entry
+        cam.ptz.camera = entry
+        self._restart_camera_stream(cam)
+        ok, err = await cam.media.check_rtsp_port(timeout=3.0)
         status_note = "🟢 554 埠連線測試成功，已立即切換！" if ok else f"⚠️ 已儲存但 554 埠暫時連不上：{err}"
         await update.message.reply_text(
-            f"✅ Tapo IP 已更新為 <code>{html.escape(new_ip)}</code>\n{html.escape(status_note)}",
+            f"✅ <b>【{html.escape(cam.entry.name)}】</b> IP 已更新為 <code>{html.escape(new_ip)}</code>\n{html.escape(status_note)}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -1562,23 +2047,25 @@ class LitePetMonitorBot:
 
     def _render_status(self) -> tuple[str, InlineKeyboardMarkup]:
         now_ts = time.time()
-        if self._stream_connected and self._last_frame_ts > 0:
-            age = max(0, int(now_ts - self._last_frame_ts))
-            stream_str = f"🟢 正常作動中（已掃描 {self._frames_received:,} 幀，{age} 秒前更新）"
-        elif self._stream_connected:
-            stream_str = "🟢 串流連線正常"
-        else:
-            stream_str = "🟡 連線中 / 重連中"
+        cam_status_lines: list[str] = []
+        for key, cam in self._cams.items():
+            if cam.stream_connected and cam.last_frame_ts > 0:
+                age = max(0, int(now_ts - cam.last_frame_ts))
+                s_str = f"🟢 作動中（{cam.frames_received:,} 幀，{age}秒前，變動 {cam.last_motion_ratio * 100:.1f}%）"
+            elif cam.stream_connected:
+                s_str = "🟢 連線正常"
+            else:
+                s_str = "🟡 連線中 / 重連中"
+            cam_status_lines.append(
+                f"• 📷 <b>{html.escape(cam.entry.name)}</b>（<code>{html.escape(cam.media.current_ip)}</code>）：{s_str}"
+            )
+
         ai_str = f"🟢 已啟用 ({self.analyzer.model})" if self.analyzer.enabled else "⚪ 未啟用"
         pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "全部寵物"
         person_str = (
             "🟢 嚴格略過（有人入鏡不拍不錄）"
             if self.cfg.ignore_when_person_present
             else "🟡 僅濾純人影／人走過"
-        )
-        motion_str = (
-            f"<b>{self._last_motion_ratio * 100:.1f}%</b>"
-            f"（最高 {self._peak_motion_ratio * 100:.1f}% ／ 門檻 {self.cfg.motion_threshold * 100:.1f}%）"
         )
         checkin_str = (
             f"每 {self.cfg.checkin_interval_minutes} 分鐘（離鏡逾 {self.cfg.out_of_view_alert_minutes} 分提醒）"
@@ -1587,16 +2074,15 @@ class LitePetMonitorBot:
         )
         presence_html = self.presence.format_html(now_ts=now_ts, tz=self.tz)
         lines = [
-            "🩺 <b>QNAP TS-131P 本機直跑系統狀態</b>",
-            f"• Tapo 串流監控：{stream_str}",
-            f"• 即時畫面變動：{motion_str}",
+            f"🩺 <b>QNAP TS-131P 本機直跑系統狀態（{len(self._cams)} 台鏡頭）</b>",
+            *cam_status_lines,
+            f"• 動態門檻：<b>{self.cfg.motion_threshold * 100:.1f}%</b> ｜ 最高變動 {self._peak_motion_ratio * 100:.1f}%",
             f"• 本次啟動統計：觸發 <b>{self._motion_triggers}</b> 次 ｜ ✅ 推播 <b>{self._pet_alerts_sent}</b> 次 ｜ ⏭️ 略過 <b>{self._skipped_count}</b> 次",
             f"• 最近一次判讀：{html.escape(self._last_event_summary)}",
             "",
             "<b>🐾 目前在鏡現況：</b>",
             presence_html,
             "",
-            f"• Tapo 位址：<code>{html.escape(self._active_tapo_ip())}</code>（可用 /setip 修改）",
             f"• Gemini 行為判讀：{ai_str}",
             f"• 鎖定辨識目標：<b>{html.escape(pets_str)}</b>",
             f"• 定時巡檢／離鏡：{checkin_str}",
@@ -1611,7 +2097,10 @@ class LitePetMonitorBot:
                     InlineKeyboardButton("🐾 立即查寵物現況", callback_data="pet:status_now"),
                     InlineKeyboardButton("🔍 左右掃描找狗狗", callback_data="ptz:scan_pets"),
                 ],
-                [InlineKeyboardButton("🧪 立即測試一次 AI 偵測", callback_data="diag:test_ai")],
+                [
+                    InlineKeyboardButton("🧪 立即測試 AI 偵測", callback_data="diag:test_ai"),
+                    InlineKeyboardButton(f"📷 攝影機管理（{len(self._cams)}台）", callback_data="cams:list"),
+                ],
                 [
                     InlineKeyboardButton("🔄 重新整理狀態", callback_data="diag:refresh"),
                     InlineKeyboardButton("⚙️ 設定中心", callback_data="cfg:main"),
@@ -1623,64 +2112,65 @@ class LitePetMonitorBot:
     async def _run_live_ai_test(self, chat_id: int) -> None:
         if self._app is None:
             return
-        try:
-            img = await self._capture_snapshot_resilient()
-        except Exception as exc:
-            await self._app.bot.send_message(
-                chat_id=chat_id,
-                text=f"❌ <b>即時測試失敗（無法擷取 Tapo 畫面）</b>\n原因：<code>{html.escape(str(exc))}</code>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
+        for cam in list(self._cams.values()):
+            try:
+                img = await self._capture_snapshot_resilient(cam.entry.key)
+            except Exception as exc:
+                await self._app.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ <b>【{html.escape(cam.entry.name)}】即時測試失敗（無法擷取畫面）</b>\n原因：<code>{html.escape(str(exc))}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                continue
 
-        vision = None
-        if self.analyzer.enabled:
-            vision = await self.analyzer.analyze(
-                [img],
-                zone_hint="手動即時測試",
+            vision = None
+            if self.analyzer.enabled:
+                vision = await self.analyzer.analyze(
+                    [img],
+                    zone_hint=f"【{cam.entry.name}】手動即時測試",
+                    pet_profiles=self.cfg.pet_profiles,
+                )
+
+            accepted, reject_reason = evaluate_pet_only_filter(
+                vision,
+                analyzer_enabled=self.analyzer.enabled,
+                filter_pets_only=self.cfg.gemini_filter_pets_only,
+                ignore_when_person_present=self.cfg.ignore_when_person_present,
                 pet_profiles=self.cfg.pet_profiles,
             )
 
-        accepted, reject_reason = evaluate_pet_only_filter(
-            vision,
-            analyzer_enabled=self.analyzer.enabled,
-            filter_pets_only=self.cfg.gemini_filter_pets_only,
-            ignore_when_person_present=self.cfg.ignore_when_person_present,
-            pet_profiles=self.cfg.pet_profiles,
-        )
+            lines = [f"🔍 <b>【{html.escape(cam.entry.name)}】即時寵物偵測測試結果</b>"]
+            if not self.analyzer.enabled:
+                lines.append("• Gemini AI：⚪ 未啟用（請先輸入 <code>/setkey</code>）")
+            elif vision is None:
+                err = self.analyzer.last_error or "未知錯誤"
+                lines.append(f"• Gemini AI：❌ 呼叫失敗（<code>{html.escape(err)}</code>）")
+            else:
+                lines.append(f"• 使用模型：<code>{html.escape(self.analyzer.model)}</code>")
+                lines.append(
+                    f"• 偵測到目標寵物：<b>{'是（' + html.escape(vision.pet_type) + '）' if vision.has_pet else '否'}</b>"
+                )
+                lines.append(f"• 偵測到人類入鏡：<b>{'是' if vision.has_person else '否'}</b>")
+                if vision.activity or vision.summary:
+                    desc = " — ".join(p for p in [vision.activity, vision.summary] if p)
+                    lines.append(f"• AI 判讀：{html.escape(desc)}")
 
-        lines = ["🔍 <b>即時寵物偵測測試結果</b>"]
-        if not self.analyzer.enabled:
-            lines.append("• Gemini AI：⚪ 未啟用（請先輸入 <code>/setkey</code>）")
-        elif vision is None:
-            err = self.analyzer.last_error or "未知錯誤"
-            lines.append(f"• Gemini AI：❌ 呼叫失敗（<code>{html.escape(err)}</code>）")
-        else:
-            lines.append(f"• 使用模型：<code>{html.escape(self.analyzer.model)}</code>")
-            lines.append(
-                f"• 偵測到目標寵物：<b>{'是（' + html.escape(vision.pet_type) + '）' if vision.has_pet else '否'}</b>"
+            if accepted:
+                lines.append("• 過濾判定：✅ <b>符合條件，若動態達標會正常推播並錄影</b>")
+            else:
+                detail = reject_reason
+                if vision is None and self.analyzer.last_error:
+                    detail = f"{reject_reason}（{self.analyzer.last_error}）"
+                lines.append(f"• 過濾判定：⏭️ <b>會被略過</b>（{html.escape(detail)}）")
+
+            buf = io.BytesIO(img)
+            buf.name = f"diag_test_{cam.entry.key}.jpg"
+            await self._app.bot.send_photo(
+                chat_id=chat_id,
+                photo=buf,
+                caption="\n".join(lines),
+                parse_mode=ParseMode.HTML,
             )
-            lines.append(f"• 偵測到人類入鏡：<b>{'是' if vision.has_person else '否'}</b>")
-            if vision.activity or vision.summary:
-                desc = " — ".join(p for p in [vision.activity, vision.summary] if p)
-                lines.append(f"• AI 判讀：{html.escape(desc)}")
-
-        if accepted:
-            lines.append("• 過濾判定：✅ <b>符合條件，若動態達標會正常推播並錄影</b>")
-        else:
-            detail = reject_reason
-            if vision is None and self.analyzer.last_error:
-                detail = f"{reject_reason}（{self.analyzer.last_error}）"
-            lines.append(f"• 過濾判定：⏭️ <b>會被略過</b>（{html.escape(detail)}）")
-
-        buf = io.BytesIO(img)
-        buf.name = "diag_test.jpg"
-        await self._app.bot.send_photo(
-            chat_id=chat_id,
-            photo=buf,
-            caption="\n".join(lines),
-            parse_mode=ParseMode.HTML,
-        )
 
     @_authorized_only
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1700,10 +2190,35 @@ class LitePetMonitorBot:
         if data == "snap":
             await q.answer("擷取即時畫面中...")
             await self._send_snap(cid)
+        elif data.startswith("snap_cam:"):
+            cam_key = data.split(":", 1)[1]
+            await q.answer("擷取即時畫面中...")
+            await self._send_snap(cid, cam_key=cam_key)
         elif data == "rec_now":
+            cam = self._primary_cam()
             await q.answer("開始錄製短片...")
-            await self._app.bot.send_message(chat_id=cid, text=f"🎬 正在錄製 {self.cfg.clip_duration_seconds} 秒短片...")  # type: ignore[union-attr]
-            asyncio.create_task(self._record_and_send_clip(None, "手動錄製", "", target_chat_id=cid))
+            await self._app.bot.send_message(  # type: ignore[union-attr]
+                chat_id=cid,
+                text=f"🎬 正在錄製【{cam.entry.name}】{self.cfg.clip_duration_seconds} 秒短片...",
+            )
+            asyncio.create_task(
+                self._record_and_send_clip(
+                    None, "手動錄製", cam.entry.name, target_chat_id=cid, cam_key=cam.entry.key
+                )
+            )
+        elif data.startswith("rec_cam:"):
+            cam_key = data.split(":", 1)[1]
+            cam = self._get_cam(cam_key) or self._primary_cam()
+            await q.answer(f"開始錄製【{cam.entry.name}】短片...")
+            await self._app.bot.send_message(  # type: ignore[union-attr]
+                chat_id=cid,
+                text=f"🎬 正在錄製【{cam.entry.name}】{self.cfg.clip_duration_seconds} 秒短片...",
+            )
+            asyncio.create_task(
+                self._record_and_send_clip(
+                    None, "手動錄製", cam.entry.name, target_chat_id=cid, cam_key=cam.entry.key
+                )
+            )
         elif data == "last_clip":
             await q.answer("查詢最新短片...")
             latest = self.storage.get_latest_clip()
@@ -1733,14 +2248,46 @@ class LitePetMonitorBot:
             names_lbl = "／".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "寵物"
             await q.answer(f"正在查看 {names_lbl} 即時狀態...")
             asyncio.create_task(self._send_live_pet_status(cid))
+        elif data == "cams:list":
+            await q.answer("已重新整理攝影機清單")
+            t, kb = self._render_cameras()
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                await self._app.bot.send_message(chat_id=cid, text=t, parse_mode=ParseMode.HTML, reply_markup=kb)  # type: ignore[union-attr]
         elif data == "ptz_menu":
             await q.answer()
+            cam = self._primary_cam()
             await self._app.bot.send_message(  # type: ignore[union-attr]
-                chat_id=cid, text="🕹️ <b>Tapo 雲台控制</b>", parse_mode=ParseMode.HTML, reply_markup=self._ptz_kb()
+                chat_id=cid,
+                text=self._ptz_header(cam),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._ptz_kb(cam.entry.key),
             )
+        elif data.startswith("ptz_sel:"):
+            cam_key = data.split(":", 1)[1]
+            cam = self._get_cam(cam_key) or self._primary_cam()
+            await q.answer(f"已切換至【{cam.entry.name}】")
+            try:
+                await q.edit_message_text(
+                    self._ptz_header(cam),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._ptz_kb(cam.entry.key),
+                )
+            except Exception:
+                pass
         elif data == "ptz:scan_pets":
             await q.answer("正在左右掃描找狗狗...")
             asyncio.create_task(self._run_ptz_find_pets(cid))
+        elif data.startswith("ptz_cam:"):
+            _, cam_key, sx, sy = data.split(":")
+            cam = self._get_cam(cam_key) or self._primary_cam()
+            ok = await cam.ptz.move_step(float(sx), float(sy))
+            await q.answer(
+                f"已微調【{cam.entry.name}】鏡頭"
+                if ok
+                else f"【{cam.entry.name}】ONVIF 控制失敗，請確認帳密與 2020 埠"
+            )
         elif data.startswith("ptz:"):
             _, sx, sy = data.split(":")
             ok = await self.ptz.move_step(float(sx), float(sy))
@@ -1933,10 +2480,14 @@ class LitePetMonitorBot:
             [
                 BotCommand("start", "🐾 顯示底部 ICON 快捷選單"),
                 BotCommand("where", "🐾 立即查 Natasha/Wanda 在鏡現況"),
-                BotCommand("find", "🔍 鏡頭左右掃描找 Natasha/Wanda"),
-                BotCommand("snap", "📸 立即查看即時畫面"),
+                BotCommand("find", "🔍 全部鏡頭左右掃描找狗狗"),
+                BotCommand("snap", "📸 查看全部或指定鏡頭即時畫面"),
                 BotCommand("clip", "🎬 觀看或錄製短片"),
                 BotCommand("today", "🐶 查看今日 Natasha/Wanda 統計"),
+                BotCommand("cams", "📷 查看與管理多台攝影機"),
+                BotCommand("addcam", "➕ 新增 Tapo 攝影機（免進 NAS）"),
+                BotCommand("renamecam", "✏️ 更改攝影機名稱"),
+                BotCommand("delcam", "🗑️ 移除攝影機"),
                 BotCommand("settings", "⚙️ 開啟設定中心"),
                 BotCommand("ptz", "🕹️ 旋轉 Tapo 雲台鏡頭"),
                 BotCommand("setpets", "🏷️ 更改鎖定辨識的狗狗名稱"),
@@ -1951,7 +2502,8 @@ class LitePetMonitorBot:
                 BotCommand("status", "🩺 檢查系統狀態"),
             ]
         )
-        self._monitor_task = asyncio.create_task(self._motion_monitor_loop())
+        for cam_key in list(self._cams.keys()):
+            self._start_camera_monitor(cam_key)
         self._daily_task = asyncio.create_task(self._daily_report_loop())
         self._checkin_task = asyncio.create_task(self._checkin_loop())
 
@@ -1988,8 +2540,8 @@ class LitePetMonitorBot:
                     pass
 
     async def _post_shutdown(self, app: Application) -> None:
-        if self._monitor_task:
-            self._monitor_task.cancel()
+        for cam_key in list(self._cams.keys()):
+            self._stop_camera_monitor(cam_key)
         if self._daily_task:
             self._daily_task.cancel()
         if self._checkin_task:
@@ -2014,6 +2566,10 @@ class LitePetMonitorBot:
             ("snap", self.cmd_snap),
             ("clip", self.cmd_clip),
             ("today", self.cmd_today),
+            ("cams", self.cmd_cams),
+            ("addcam", self.cmd_addcam),
+            ("renamecam", self.cmd_renamecam),
+            ("delcam", self.cmd_delcam),
             ("ptz", self.cmd_ptz),
             ("mute", self.cmd_mute),
             ("unmute", self.cmd_unmute),

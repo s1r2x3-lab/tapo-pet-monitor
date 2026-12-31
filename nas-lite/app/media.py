@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from app.config import BaseSettings, resolve_tz
+from app.config import BaseSettings, CameraEntry, resolve_tz
 
 logger = logging.getLogger(__name__)
 
@@ -113,30 +113,53 @@ class TapoMediaClient:
         self,
         settings: BaseSettings,
         ip_provider: Callable[[], str] | None = None,
+        camera: CameraEntry | None = None,
     ) -> None:
         self.settings = settings
         self._ip_provider = ip_provider
+        self.camera = camera
         self.tz = resolve_tz(settings.tz)
         self.clips_dir = Path(settings.clips_dir)
         self.clips_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def current_ip(self) -> str:
+        if self.camera is not None and self.camera.ip.strip():
+            return self.camera.ip.strip()
         if self._ip_provider is not None:
             val = self._ip_provider().strip()
             if val:
                 return val
         return self.settings.tapo_ip
 
+    @property
+    def current_user(self) -> str:
+        if self.camera is not None and self.camera.user.strip():
+            return self.camera.user.strip()
+        return self.settings.tapo_user
+
+    @property
+    def current_password(self) -> str:
+        if self.camera is not None and self.camera.password.strip():
+            return self.camera.password.strip()
+        return self.settings.tapo_password
+
+    @property
+    def current_rtsp_port(self) -> int:
+        if self.camera is not None and self.camera.rtsp_port:
+            return self.camera.rtsp_port
+        return self.settings.tapo_rtsp_port
+
     def rtsp_url(self, stream: str = "stream1") -> str:
-        user = quote(self.settings.tapo_user, safe="")
-        pwd = quote(self.settings.tapo_password, safe="")
-        return f"rtsp://{user}:{pwd}@{self.current_ip}:{self.settings.tapo_rtsp_port}/{stream}"
+        user = quote(self.current_user, safe="")
+        pwd = quote(self.current_password, safe="")
+        return f"rtsp://{user}:{pwd}@{self.current_ip}:{self.current_rtsp_port}/{stream}"
 
     async def check_rtsp_port(self, timeout: float = 3.0) -> tuple[bool, str]:
         """3 秒內快速檢查 Tapo RTSP 埠是否可連線，區分 IP 跳號／離線與串流忙碌。"""
         ip = self.current_ip
-        port = self.settings.tapo_rtsp_port
+        port = self.current_rtsp_port
+        cam_tag = f"【{self.camera.name}】" if self.camera is not None else ""
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(ip, port), timeout=timeout
@@ -151,7 +174,7 @@ class TapoMediaClient:
         except Exception:
             return (
                 False,
-                f"無法連線至 Tapo {ip}:{port}（攝影機離線或 IP 已變更，請確認 Tapo App 的 IP 後可用 /setip 新IP 立即修改）",
+                f"無法連線至 {cam_tag}Tapo {ip}:{port}（攝影機離線或 IP 已變更，可用 /setip 新IP 立即修改）",
             )
 
     async def capture_snapshot(self, stream: str = "stream1", timeout: float = 12.0) -> bytes:
@@ -260,7 +283,8 @@ class TapoMediaClient:
         now = datetime.now(self.tz)
         day_dir = self.clips_dir / now.strftime("%Y-%m-%d")
         day_dir.mkdir(parents=True, exist_ok=True)
-        out_path = day_dir / f"pet_{now.strftime('%H%M%S')}.mp4"
+        cam_prefix = f"{self.camera.key}_" if self.camera is not None else ""
+        out_path = day_dir / f"pet_{cam_prefix}{now.strftime('%H%M%S')}.mp4"
         url = self.rtsp_url(stream)
 
         # 視訊直接 -c:v copy 零轉碼（幾乎不吃 TS-131P CPU），音訊轉 AAC 確保 iPhone 原生可播
@@ -357,22 +381,38 @@ class TapoOnvifPtzClient:
         self,
         settings: BaseSettings,
         ip_provider: Callable[[], str] | None = None,
+        camera: CameraEntry | None = None,
     ) -> None:
         self.settings = settings
         self._ip_provider = ip_provider
+        self.camera = camera
 
     @property
     def ptz_url(self) -> str:
+        if self.camera is not None and self.camera.ip.strip():
+            ip = self.camera.ip.strip()
+            port = self.camera.onvif_port or self.settings.tapo_onvif_port
+            return f"http://{ip}:{port}/onvif/service"
         ip = self._ip_provider().strip() if self._ip_provider is not None else ""
         if not ip:
             ip = self.settings.tapo_ip
         return f"http://{ip}:{self.settings.tapo_onvif_port}/onvif/service"
 
     def _wsse_header(self) -> str:
+        user = (
+            self.camera.user.strip()
+            if self.camera is not None and self.camera.user.strip()
+            else self.settings.tapo_user
+        )
+        pwd = (
+            self.camera.password.strip()
+            if self.camera is not None and self.camera.password.strip()
+            else self.settings.tapo_password
+        )
         nonce_raw = os.urandom(16)
         created = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
         digest_raw = hashlib.sha1(
-            nonce_raw + created.encode("utf-8") + self.settings.tapo_password.encode("utf-8")
+            nonce_raw + created.encode("utf-8") + pwd.encode("utf-8")
         ).digest()
         nonce_b64 = base64.b64encode(nonce_raw).decode("ascii")
         digest_b64 = base64.b64encode(digest_raw).decode("ascii")
@@ -380,7 +420,7 @@ class TapoOnvifPtzClient:
         <s:Header>
           <Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
             <UsernameToken>
-              <Username>{self.settings.tapo_user}</Username>
+              <Username>{user}</Username>
               <Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest_b64}</Password>
               <Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">{nonce_b64}</Nonce>
               <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{created}</Created>

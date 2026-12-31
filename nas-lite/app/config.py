@@ -135,11 +135,48 @@ class BaseSettings:
 
 
 @dataclass
+class CameraEntry:
+    """單台 Tapo 攝影機設定（user/password 留空時自動沿用主帳號密碼）。"""
+
+    key: str
+    name: str
+    ip: str
+    user: str = ""
+    password: str = ""
+    rtsp_port: int = 554
+    onvif_port: int = 2020
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "name": self.name,
+            "ip": self.ip,
+            "user": self.user,
+            "password": self.password,
+            "rtsp_port": self.rtsp_port,
+            "onvif_port": self.onvif_port,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CameraEntry":
+        return cls(
+            key=str(data["key"]).strip().lower(),
+            name=str(data.get("name") or data["key"]).strip(),
+            ip=str(data["ip"]).strip(),
+            user=str(data.get("user", "")).strip(),
+            password=str(data.get("password", "")).strip(),
+            rtsp_port=int(data.get("rtsp_port", 554)),
+            onvif_port=int(data.get("onvif_port", 2020)),
+        )
+
+
+@dataclass
 class LiteRuntimeConfig:
     """所有可在 Telegram 內點按鈕修改並持久化的設定。"""
 
     allowed_chat_ids: set[int] = field(default_factory=set)
     tapo_ip: str = ""
+    cameras: dict[str, CameraEntry] = field(default_factory=dict)
     motion_threshold: float = 0.035  # 3.5% 像素變化觸發（越低越靈敏）
     cooldown_seconds: int = 60
     auto_record_clip: bool = True
@@ -160,6 +197,7 @@ class LiteRuntimeConfig:
         return {
             "allowed_chat_ids": sorted(self.allowed_chat_ids),
             "tapo_ip": self.tapo_ip,
+            "cameras": {k: v.to_dict() for k, v in self.cameras.items()},
             "motion_threshold": self.motion_threshold,
             "cooldown_seconds": self.cooldown_seconds,
             "auto_record_clip": self.auto_record_clip,
@@ -196,6 +234,15 @@ class LiteConfigStore:
         self.config = LiteRuntimeConfig(
             allowed_chat_ids=set(base.allowed_chat_ids),
             tapo_ip=base.tapo_ip,
+            cameras={
+                "cam1": CameraEntry(
+                    key="cam1",
+                    name=os.getenv("TAPO_CAM_NAME", "客廳").strip() or "客廳",
+                    ip=base.tapo_ip,
+                    rtsp_port=base.tapo_rtsp_port,
+                    onvif_port=base.tapo_onvif_port,
+                )
+            },
             motion_threshold=float(os.getenv("MOTION_THRESHOLD", "0.035")),
             cooldown_seconds=int(os.getenv("NOTIFY_COOLDOWN_SECONDS", "60")),
             auto_record_clip=_parse_bool(os.getenv("AUTO_RECORD_CLIP", "true"), True),
@@ -238,6 +285,16 @@ class LiteConfigStore:
             self.config.allowed_chat_ids = ids
         if "tapo_ip" in raw and str(raw["tapo_ip"]).strip():
             self.config.tapo_ip = str(raw["tapo_ip"]).strip()
+        if "cameras" in raw and isinstance(raw["cameras"], dict):
+            loaded_cams: dict[str, CameraEntry] = {}
+            for _, v in raw["cameras"].items():
+                if isinstance(v, dict) and v.get("key") and v.get("ip"):
+                    ce = CameraEntry.from_dict(v)
+                    loaded_cams[ce.key] = ce
+            if loaded_cams:
+                self.config.cameras = loaded_cams
+        elif self.config.tapo_ip and "cam1" in self.config.cameras:
+            self.config.cameras["cam1"].ip = self.config.tapo_ip
         if "motion_threshold" in raw:
             self.config.motion_threshold = max(0.005, min(0.30, float(raw["motion_threshold"])))
         if "cooldown_seconds" in raw:
@@ -296,6 +353,78 @@ class LiteConfigStore:
             encoding="utf-8",
         )
         os.replace(tmp, self.store_path)
+
+    def find_camera(self, query: str) -> CameraEntry | None:
+        q = query.strip().lower()
+        if not q:
+            return None
+        if q in self.config.cameras:
+            return self.config.cameras[q]
+        for cam in self.config.cameras.values():
+            if cam.name.strip().lower() == q:
+                return cam
+        return None
+
+    def upsert_camera(
+        self,
+        *,
+        name: str,
+        ip: str,
+        key: str | None = None,
+        user: str = "",
+        password: str = "",
+    ) -> CameraEntry:
+        clean_name = name.strip()
+        clean_ip = ip.strip()
+        existing = self.find_camera(key or clean_name)
+        if existing is not None:
+            existing.name = clean_name or existing.name
+            existing.ip = clean_ip
+            if user:
+                existing.user = user.strip()
+            if password:
+                existing.password = password.strip()
+            if existing.key == "cam1":
+                self.config.tapo_ip = clean_ip
+            self.save()
+            return existing
+
+        idx = 1
+        while f"cam{idx}" in self.config.cameras:
+            idx += 1
+        new_key = (key or f"cam{idx}").strip().lower()
+        entry = CameraEntry(
+            key=new_key,
+            name=clean_name or new_key,
+            ip=clean_ip,
+            user=user.strip(),
+            password=password.strip(),
+            rtsp_port=self.base.tapo_rtsp_port,
+            onvif_port=self.base.tapo_onvif_port,
+        )
+        self.config.cameras[new_key] = entry
+        if new_key == "cam1":
+            self.config.tapo_ip = clean_ip
+        self.save()
+        return entry
+
+    def rename_camera(self, query: str, new_name: str) -> CameraEntry | None:
+        cam = self.find_camera(query)
+        if cam is None or not new_name.strip():
+            return None
+        cam.name = new_name.strip()
+        self.save()
+        return cam
+
+    def remove_camera(self, query: str) -> CameraEntry | None:
+        if len(self.config.cameras) <= 1:
+            return None
+        cam = self.find_camera(query)
+        if cam is None:
+            return None
+        removed = self.config.cameras.pop(cam.key)
+        self.save()
+        return removed
 
     def add_member(self, chat_id: int) -> bool:
         if chat_id in self.config.allowed_chat_ids:
