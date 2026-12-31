@@ -178,14 +178,14 @@ class LiteRuntimeConfig:
     tapo_ip: str = ""
     cameras: dict[str, CameraEntry] = field(default_factory=dict)
     motion_threshold: float = 0.035  # 3.5% 像素變化觸發（越低越靈敏）
-    cooldown_seconds: int = 60
+    cooldown_seconds: int = 20
     auto_record_clip: bool = True
     clip_duration_seconds: int = 12
     gemini_api_key: str = ""
     gemini_filter_pets_only: bool = True
     ignore_when_person_present: bool = True
     burst_analysis_enabled: bool = True
-    checkin_interval_minutes: int = 30
+    checkin_interval_minutes: int = 10
     out_of_view_alert_minutes: int = 60
     checkin_send_periodic_photo: bool = False
     daily_report_time: str = "21:00"
@@ -244,7 +244,7 @@ class LiteConfigStore:
                 )
             },
             motion_threshold=float(os.getenv("MOTION_THRESHOLD", "0.035")),
-            cooldown_seconds=int(os.getenv("NOTIFY_COOLDOWN_SECONDS", "60")),
+            cooldown_seconds=int(os.getenv("NOTIFY_COOLDOWN_SECONDS", "20")),
             auto_record_clip=_parse_bool(os.getenv("AUTO_RECORD_CLIP", "true"), True),
             clip_duration_seconds=int(os.getenv("CLIP_DURATION_SECONDS", "12")),
             gemini_api_key=base.gemini_api_key,
@@ -254,7 +254,7 @@ class LiteConfigStore:
             ignore_when_person_present=_parse_bool(
                 os.getenv("IGNORE_WHEN_PERSON_PRESENT", "true"), True
             ),
-            checkin_interval_minutes=int(os.getenv("CHECKIN_INTERVAL_MINUTES", "30")),
+            checkin_interval_minutes=int(os.getenv("CHECKIN_INTERVAL_MINUTES", "10")),
             out_of_view_alert_minutes=int(os.getenv("OUT_OF_VIEW_ALERT_MINUTES", "60")),
             checkin_send_periodic_photo=_parse_bool(
                 os.getenv("CHECKIN_SEND_PERIODIC_PHOTO", "false"), False
@@ -298,7 +298,7 @@ class LiteConfigStore:
         if "motion_threshold" in raw:
             self.config.motion_threshold = max(0.005, min(0.30, float(raw["motion_threshold"])))
         if "cooldown_seconds" in raw:
-            self.config.cooldown_seconds = max(10, min(3600, int(raw["cooldown_seconds"])))
+            self.config.cooldown_seconds = max(5, min(3600, int(raw["cooldown_seconds"])))
         if "auto_record_clip" in raw:
             self.config.auto_record_clip = bool(raw["auto_record_clip"])
         if "clip_duration_seconds" in raw:
