@@ -268,33 +268,46 @@ class LitePetMonitorBot:
         return time.time() < self._muted_until
 
     async def _capture_snapshot_resilient(self, cam_key: str | None = None) -> bytes:
-        """高可靠截圖：先做 3 秒埠檢查；若該台 Tapo 2 連線額滿導致逾時，只暫讓該台的背景串流槽位再重試。"""
+        """高可靠截圖：先做 2.5 秒 RTSP 驗證診斷；若該台 Tapo 2 連線額滿，改用溫和讓出該台背景串流槽位再重試。"""
         cam = self._get_cam(cam_key) or self._primary_cam()
         async with cam.snapshot_lock:
-            ok_port, port_err = await cam.media.check_rtsp_port(timeout=3.0)
-            if not ok_port:
-                raise RuntimeError(port_err)
+            ok_probe, probe_err, rtsp_code = await cam.media.probe_rtsp_status(
+                "stream1", timeout=2.5
+            )
+            if not ok_probe and rtsp_code not in {453, 503}:
+                raise RuntimeError(probe_err)
 
-            try:
-                return await cam.media.capture_snapshot("stream1", timeout=10.0)
-            except Exception as first_exc:
-                logger.warning(
-                    "[%s] stream1 即時截圖失敗（%s），暫時讓出該台背景監控連線並重試...",
-                    cam.entry.name,
-                    first_exc,
-                )
+            if ok_probe:
+                try:
+                    return await cam.media.capture_snapshot("stream1", timeout=10.0)
+                except Exception as first_exc:
+                    err_str = str(first_exc)
+                    # 若明確是驗證失敗（401）或找不到路徑（404），不需浪費時間重試
+                    if "401" in err_str or "404" in err_str:
+                        raise
+                    logger.warning(
+                        "[%s] stream1 即時截圖失敗（%s），暫時讓出該台背景監控連線並重試...",
+                        cam.entry.name,
+                        first_exc,
+                    )
 
             # 只暫停此攝影機的背景 stream2 監控，完全不影響其他攝影機
             cam.monitor_resume_event.clear()
             try:
                 proc = cam.monitor_proc
                 if proc is not None and proc.returncode is None:
-                    proc.kill()
+                    # 先送 SIGTERM 讓 FFmpeg 正常發 RTSP TEARDOWN 釋放 Tapo 連線槽位
                     try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
                     except Exception:
-                        pass
-                await asyncio.sleep(0.6)
+                        if proc.returncode is None:
+                            proc.kill()
+                            try:
+                                await asyncio.wait_for(proc.wait(), timeout=1.5)
+                            except Exception:
+                                pass
+                await asyncio.sleep(1.0)
                 try:
                     return await cam.media.capture_snapshot("stream1", timeout=12.0)
                 except Exception as second_exc:
@@ -1420,13 +1433,13 @@ class LitePetMonitorBot:
             self._ip_wizard.pop(chat_id, None)
 
         if label == "🐾 寵物現況":
-            await self._send_live_pet_status(chat_id)
+            asyncio.create_task(self._send_live_pet_status(chat_id))
         elif label == "🔍 掃描找狗狗":
             asyncio.create_task(self._run_ptz_find_pets(chat_id))
         elif label == "📷 攝影機":
             await self.cmd_cams(update, context)
         elif label == "📸 即時畫面":
-            await self._send_snap(chat_id)
+            asyncio.create_task(self._send_snap(chat_id))
         elif label == "🎬 錄製短片":
             rows: list[list[InlineKeyboardButton]] = []
             if len(self._cams) > 1:
@@ -1515,7 +1528,8 @@ class LitePetMonitorBot:
         else:
             targets = list(self._cams.values())
 
-        for cam in targets:
+        async def _snap_one(cam: _CameraRuntime) -> None:
+            assert self._app is not None
             try:
                 img = await self._capture_snapshot_resilient(cam.entry.key)
                 buf = io.BytesIO(img)
@@ -1530,6 +1544,8 @@ class LitePetMonitorBot:
                     chat_id=chat_id,
                     text=f"❌ 【{cam.entry.name}】擷取即時畫面失敗：{exc}",
                 )
+
+        await asyncio.gather(*(_snap_one(c) for c in targets))
 
     @_authorized_only
     async def cmd_clip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2006,7 +2022,7 @@ class LitePetMonitorBot:
             self._cams[entry.key] = cam
             self._start_camera_monitor(entry.key)
 
-        ok, err = await cam.media.check_rtsp_port(timeout=3.0)
+        ok, err, _ = await cam.media.probe_rtsp_status("stream1", timeout=3.0)
         return entry, ok, err, existed
 
     def _format_camera_saved_result(
@@ -2566,11 +2582,11 @@ class LitePetMonitorBot:
 
         if data == "snap":
             await q.answer("擷取即時畫面中...")
-            await self._send_snap(cid)
+            asyncio.create_task(self._send_snap(cid))
         elif data.startswith("snap_cam:"):
             cam_key = data.split(":", 1)[1]
             await q.answer("擷取即時畫面中...")
-            await self._send_snap(cid, cam_key=cam_key)
+            asyncio.create_task(self._send_snap(cid, cam_key=cam_key))
         elif data == "rec_now":
             cam = self._primary_cam()
             await q.answer("開始錄製短片...")

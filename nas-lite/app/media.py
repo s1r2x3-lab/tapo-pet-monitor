@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -177,6 +178,130 @@ class TapoMediaClient:
                 f"無法連線至 {cam_tag}Tapo {ip}:{port}（攝影機離線或 IP 已變更，可用 /setip 新IP 立即修改）",
             )
 
+    async def probe_rtsp_status(
+        self, stream: str = "stream1", timeout: float = 2.5
+    ) -> tuple[bool, str, int]:
+        """快速以純 Python 執行 RTSP DESCRIBE + Digest 驗證，2 秒內精準區分離線、401 帳密／第三方相容性、453 連線滿與非 RTSP 裝置。
+
+        回傳 (ok_to_proceed, error_message, rtsp_status_code)。
+        """
+        ip = self.current_ip
+        port = self.current_rtsp_port
+        cam_tag = f"【{self.camera.name}】" if self.camera is not None else ""
+        uri = f"rtsp://{ip}:{port}/{stream}"
+
+        async def _send_describe(
+            cseq: int, auth_header: str = ""
+        ) -> tuple[int, str, str]:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, port), timeout=timeout
+            )
+            try:
+                req_lines = [
+                    f"DESCRIBE {uri} RTSP/1.0",
+                    f"CSeq: {cseq}",
+                    "User-Agent: LibVLC/3.0.20",
+                    "Accept: application/sdp",
+                ]
+                if auth_header:
+                    req_lines.append(f"Authorization: {auth_header}")
+                req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
+                writer.write(req)
+                await asyncio.wait_for(writer.drain(), timeout=timeout)
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 4096:
+                    chunk = await asyncio.wait_for(reader.read(1024), timeout=timeout)
+                    if not chunk:
+                        break
+                    buf += chunk
+                text = buf.decode("utf-8", errors="replace")
+                first_line = text.splitlines()[0].strip() if text.splitlines() else ""
+                m = re.match(r"^RTSP/\d\.\d\s+(\d{3})", first_line)
+                code = int(m.group(1)) if m else 0
+                return code, first_line, text
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        try:
+            code, first_line, raw_resp = await _send_describe(1)
+        except OSError:
+            return (
+                False,
+                f"無法連線至 {cam_tag}Tapo {ip}:{port}（攝影機離線或 IP 已變更，可點 📷 攝影機 → 📡 按鍵修改 IP）",
+                0,
+            )
+        except asyncio.TimeoutError:
+            return (
+                False,
+                f"{cam_tag}{ip}:{port} 沒有 RTSP 回應（可能選到非攝影機 IP、Tapo App 開啟了「隱私模式」，或新 C200 尚未開啟「第三方相容性」／需重開機）",
+                0,
+            )
+        except Exception as exc:
+            return False, f"連線 {cam_tag}{ip}:{port} 失敗：{exc}", 0
+
+        if code == 0:
+            return (
+                False,
+                f"{cam_tag}{ip}:{port} 回應非 RTSP 格式（{first_line[:40] or '空回應'}），請確認此 IP 是否確實為新 Tapo C200",
+                0,
+            )
+
+        if code == 401:
+            user = self.current_user
+            pwd = self.current_password
+            auth_hdr = ""
+            realm_m = re.search(r'realm="([^"]+)"', raw_resp, re.IGNORECASE)
+            nonce_m = re.search(r'nonce="([^"]+)"', raw_resp, re.IGNORECASE)
+            if realm_m and nonce_m:
+                realm = realm_m.group(1)
+                nonce = nonce_m.group(1)
+                ha1 = hashlib.md5(f"{user}:{realm}:{pwd}".encode("utf-8")).hexdigest()
+                ha2 = hashlib.md5(f"DESCRIBE:{uri}".encode("utf-8")).hexdigest()
+                resp_hash = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+                auth_hdr = (
+                    f'Digest username="{user}", realm="{realm}", '
+                    f'nonce="{nonce}", uri="{uri}", response="{resp_hash}"'
+                )
+            elif "basic" in raw_resp.lower():
+                b64 = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+                auth_hdr = f"Basic {b64}"
+
+            if auth_hdr:
+                try:
+                    code, _, _ = await _send_describe(2, auth_hdr)
+                except asyncio.TimeoutError:
+                    return (
+                        False,
+                        f"{cam_tag}{ip} 驗證後無回應（請確認新 C200 未開啟隱私模式，或於 Tapo App 重開機一次）",
+                        0,
+                    )
+                except Exception:
+                    return True, "", 401
+
+        if code == 401:
+            return (
+                False,
+                f"{cam_tag}{ip} Tapo 帳號密碼不符 (401)！請在 Tapo App 確認此台的「攝影機設定 → 進階設定 → 攝影機帳號」與客廳那台完全相同，並開啟「第三方相容性」",
+                401,
+            )
+        if code in {453, 503}:
+            return (
+                False,
+                f"{cam_tag}{ip} Tapo RTSP 連線數已滿 ({code})，請先關閉手機 Tapo App 即時畫面或其他監控軟體",
+                code,
+            )
+        if code == 404:
+            return (
+                False,
+                f"{cam_tag}{ip} 找不到 {stream} (404)，請確認此 IP 是否確實為 Tapo 攝影機",
+                404,
+            )
+        return True, "", code
+
     async def capture_snapshot(self, stream: str = "stream1", timeout: float = 12.0) -> bytes:
         url = self.rtsp_url(stream)
         cmd = [
@@ -217,8 +342,16 @@ class TapoMediaClient:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
+            err_tail = ""
+            if proc.stderr is not None:
+                try:
+                    raw_err = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
+                    err_tail = raw_err.decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
             await proc.wait()
-            raise RuntimeError(f"擷取 Tapo {stream} 畫面逾時（可能 RTSP 連線數已滿或訊號不穩）")
+            suffix = f"（{err_tail[:100]}）" if err_tail else "（可能 RTSP 連線數已滿、Wi-Fi 訊號不穩，或新 C200 需在 Tapo App 重開機一次）"
+            raise RuntimeError(f"擷取 Tapo {stream} 畫面逾時{suffix}")
 
         if proc.returncode != 0 or not stdout:
             err = stderr.decode("utf-8", errors="replace").strip()
@@ -769,10 +902,32 @@ async def scan_lan_tapo_cameras(
         except Exception:
             return False
 
+    async def _probe_rtsp(ip: str, port: int) -> bool:
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
+            try:
+                req = (
+                    f"OPTIONS rtsp://{ip}:{port}/stream1 RTSP/1.0\r\n"
+                    "CSeq: 1\r\n"
+                    "User-Agent: LibVLC/3.0.20\r\n\r\n"
+                ).encode("ascii")
+                writer.write(req)
+                await asyncio.wait_for(writer.drain(), timeout=timeout)
+                data = await asyncio.wait_for(reader.read(256), timeout=timeout)
+                return data.startswith(b"RTSP/")
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+        except Exception:
+            return False
+
     async def _check_host(last_octet: int) -> tuple[str, bool] | None:
         ip = f"{prefix}.{last_octet}"
         async with sem:
-            if not await _probe_port(ip, rtsp_port):
+            if not await _probe_rtsp(ip, rtsp_port):
                 return None
             has_onvif = await _probe_port(ip, onvif_port)
             return (ip, has_onvif)
