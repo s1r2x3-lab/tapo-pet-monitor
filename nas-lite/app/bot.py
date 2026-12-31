@@ -209,8 +209,6 @@ class LitePetMonitorBot:
                     "LibVLC/3.0.20",
                     "-rtsp_transport",
                     "tcp",
-                    "-rw_timeout",
-                    "8000000",
                     "-i",
                     stream_url,
                     "-vf",
