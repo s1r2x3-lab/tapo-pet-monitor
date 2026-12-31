@@ -27,20 +27,21 @@ MAX_TELEGRAM_VIDEO_BYTES = 49 * 1024 * 1024
 PET_VISION_PROMPT = (
     "你是專業的居家寵物行為與健康狀態分析助手。你可能會收到 1 張或連續 3 張（間隔約 1.5 秒，依時間順序排列）的監視器截圖。\n"
     "【重要原則：只偵測目標寵物，絕對不要追蹤、回報或描述畫面中的人類！】\n"
-    "請對比連續畫面中的位置、姿勢、耳朵、尾巴與周圍物品（飯碗、水盆、尿墊、門口、家具），精準判斷：\n"
+    "請對比連續畫面中的位置、姿勢、耳朵、尾巴與周圍物品（飯碗、水盆、尿墊、門口、陽台欄杆、家具），精準判斷：\n"
     "1. has_pet / matched_pets：畫面中是否出現指定的目標寵物（若只有人、人臉、手腳、背影、家具、抱枕、陰影或光線變化，務必將 has_pet 設為 false 且 matched_pets 設為 []，絕不可把人誤判為寵物）。\n"
     "2. has_person：畫面中是否出現任何人類（包含人臉、身體、手、腳、背影或走動的人影），有則 true，沒有則 false。\n"
     "3. pet_is_moving：在連續畫面中，目標寵物本身是否有明顯移動、改變姿勢或正在活動？若變動只是人走動、開關門或光影變化，而目標寵物全程靜止／趴睡不動，請設為 false。\n"
     "4. 姿勢（posture）：從「趴睡、坐著、站立、走動、奔跑打鬧、低頭進食/喝水、蹲姿如廁」中選最貼近的一項。\n"
     "5. 情緒狀態（emotion）：從「放鬆、開心、警戒、焦慮、異常」中選一項。\n"
-    "6. 具體行為（activity）：2~8字，例如「正在吃飯、喝水中、上廁所、趴著睡覺、客廳走動、路過畫面、焦慮踱步、咬家具」，不可提及人類。\n"
-    "7. 異常警示（is_anomaly）：僅在目標寵物出現咬家具拆家、激烈打架、疑似嘔吐/不適、危險攀爬或明顯焦慮踱步抓門時設為 true，並填寫簡短 anomaly_reason。\n"
-    "8. summary：一句35字內親切繁中描述，只描述寵物行為，完全不要提及或追蹤人類。\n"
+    "6. 行為標籤（behavior_tag）：從「eat(吃飯)、drink(喝水)、toilet(如廁)、sleep(睡覺)、play(活動玩耍)、bark(吠叫哀鳴)、vomit(嘔吐不適)、lick_excess(過度舔咬/跛行)、danger(危險攀爬/咬電線/破壞)、normal(一般)」中選最貼近的一個英文標籤。\n"
+    "7. 具體行為（activity）：2~8字，例如「正在吃飯、喝水中、上廁所、趴著睡覺、客廳走動、焦慮踱步、啃咬家具、疑似嘔吐」，不可提及人類。\n"
+    "8. 異常警示（is_anomaly / anomaly_severity）：若出現疑似嘔吐/乾嘔、跛行、過度舔咬同一部位、咬電線/家具拆家、激烈打架、危險攀爬陽台/窗台或明顯焦慮抓門吠叫，請設 is_anomaly 為 true，填寫 anomaly_reason，並依嚴重度填 anomaly_severity（\"urgent\"=危險/嘔吐/啃電線/攀爬，\"warning\"=拆家/焦慮/過度舔咬，\"none\"=無）。\n"
+    "9. summary：一句35字內親切繁中描述，只描述寵物行為，完全不要提及或追蹤人類。\n"
     "請嚴格只回傳 JSON 格式，不要加上 markdown 程式碼區塊：\n"
     '{"has_pet": true或false, "has_person": false, "pet_is_moving": true, '
     '"matched_pets": ["出現的寵物名稱"], "pet_type": "寵物名稱(多隻用、分隔)", '
-    '"posture": "姿勢", "emotion": "情緒", "activity": "2~8字行為", '
-    '"is_anomaly": false, "anomaly_reason": "", "summary": "一句35字內親切繁中描述"}'
+    '"posture": "姿勢", "emotion": "情緒", "behavior_tag": "normal", "activity": "2~8字行為", '
+    '"is_anomaly": false, "anomaly_severity": "none", "anomaly_reason": "", "summary": "一句35字內親切繁中描述"}'
 )
 
 HUMAN_LABEL_KEYWORDS = {
@@ -74,6 +75,8 @@ class VisionAnalysis:
     anomaly_reason: str = ""
     has_person: bool = False
     pet_is_moving: bool = True
+    behavior_tag: str = "normal"
+    anomaly_severity: str = "none"
 
 
 def evaluate_pet_only_filter(
@@ -275,10 +278,12 @@ class TapoMediaClient:
             "1000000",
             "-i",
             url,
+            "-vf",
+            "scale='min(1280,iw)':-2",
             "-frames:v",
             "1",
             "-q:v",
-            "3",
+            "4",
             "-f",
             "image2pipe",
             "-vcodec",
@@ -606,6 +611,15 @@ class LiteGeminiAnalyzer:
             raw_model = DEFAULT_GEMINI_MODEL
         self.model = raw_model
         self.last_error: str = ""
+        self._sem: asyncio.Semaphore | None = None
+        self._sem_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_sem(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._sem_loop is not loop:
+            self._sem = asyncio.Semaphore(2)
+            self._sem_loop = loop
+        return self._sem
 
     @property
     def enabled(self) -> bool:
@@ -717,46 +731,95 @@ class LiteGeminiAnalyzer:
         }
 
         self.last_error = ""
+        timeout_cfg = httpx.Timeout(connect=12.0, read=48.0, write=30.0, pool=15.0)
         try:
-            async with httpx.AsyncClient(timeout=22.0) as client:
-                tried: set[str] = set()
-                candidates = self._candidate_models()
-                discovered = False
-                idx = 0
-                while idx < len(candidates):
-                    candidate = candidates[idx]
-                    idx += 1
-                    if candidate in tried:
-                        continue
-                    tried.add(candidate)
-                    url = f"{GEMINI_API_BASE}/{candidate}:generateContent"
-                    resp = await client.post(url, params={"key": self.api_key}, json=payload)
-                    if resp.status_code == 404:
-                        detail = ""
+            async with self._get_sem():
+                async with httpx.AsyncClient(timeout=timeout_cfg) as client:
+                    tried: set[str] = set()
+                    candidates = self._candidate_models()
+                    discovered = False
+                    had_404_on_primary = False
+                    transient_attempts = 0
+                    idx = 0
+                    while idx < len(candidates):
+                        candidate = candidates[idx]
+                        idx += 1
+                        if candidate in tried:
+                            continue
+                        tried.add(candidate)
+                        url = f"{GEMINI_API_BASE}/{candidate}:generateContent"
                         try:
-                            detail = str(resp.json().get("error", {}).get("message", "")).strip()
-                        except Exception:
-                            pass
-                        self.last_error = f"Gemini HTTP 404 ({candidate}: {detail[:80]})"
-                        logger.warning("模型 %s 回傳 404（%s），自動嘗試下一個可用模型...", candidate, detail[:80])
-                        if idx == len(candidates) and not discovered:
-                            discovered = True
-                            for extra in await self._discover_flash_models(client):
-                                if extra not in tried and extra not in candidates:
-                                    candidates.append(extra)
-                        continue
-                    resp.raise_for_status()
-                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    if candidate != self.model:
-                        logger.info("已自動切換為可用 Gemini 模型：%s", candidate)
-                        self.model = candidate
-                    allowed = set(pet_profiles.keys()) if pet_profiles else None
-                    parsed = self.parse_response(text, allowed_pets=allowed)
-                    if parsed is None:
-                        self.last_error = "Gemini 回傳格式無法解析"
-                    else:
-                        self.last_error = ""
-                    return parsed
+                            resp = await client.post(
+                                url, params={"key": self.api_key}, json=payload
+                            )
+                        except httpx.TimeoutException as exc:
+                            transient_attempts += 1
+                            self.last_error = f"{type(exc).__name__} ({candidate})"
+                            logger.warning(
+                                "模型 %s 回應逾時（%s），自動切換備援模型重試...",
+                                candidate,
+                                type(exc).__name__,
+                            )
+                            if transient_attempts >= 2:
+                                break
+                            continue
+
+                        if resp.status_code == 404:
+                            if candidate == self.model:
+                                had_404_on_primary = True
+                            detail = ""
+                            try:
+                                detail = str(
+                                    resp.json().get("error", {}).get("message", "")
+                                ).strip()
+                            except Exception:
+                                pass
+                            self.last_error = f"Gemini HTTP 404 ({candidate}: {detail[:80]})"
+                            logger.warning(
+                                "模型 %s 回傳 404（%s），自動嘗試下一個可用模型...",
+                                candidate,
+                                detail[:80],
+                            )
+                            if idx == len(candidates) and not discovered:
+                                discovered = True
+                                for extra in await self._discover_flash_models(client):
+                                    if extra not in tried and extra not in candidates:
+                                        candidates.append(extra)
+                            continue
+
+                        if resp.status_code in {429, 500, 502, 503, 504}:
+                            transient_attempts += 1
+                            detail = ""
+                            try:
+                                detail = str(
+                                    resp.json().get("error", {}).get("message", "")
+                                ).strip()
+                            except Exception:
+                                pass
+                            self.last_error = f"Gemini HTTP {resp.status_code}" + (
+                                f"（{detail[:60]}）" if detail else ""
+                            )
+                            logger.warning(
+                                "模型 %s 暫時忙碌（HTTP %s），自動改用備援模型...",
+                                candidate,
+                                resp.status_code,
+                            )
+                            if transient_attempts >= 2:
+                                break
+                            continue
+
+                        resp.raise_for_status()
+                        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        if candidate != self.model and had_404_on_primary:
+                            logger.info("已自動切換為可用 Gemini 模型：%s", candidate)
+                            self.model = candidate
+                        allowed = set(pet_profiles.keys()) if pet_profiles else None
+                        parsed = self.parse_response(text, allowed_pets=allowed)
+                        if parsed is None:
+                            self.last_error = "Gemini 回傳格式無法解析"
+                        else:
+                            self.last_error = ""
+                        return parsed
             logger.warning("所有候選 Gemini 模型皆無法使用：%s", self.last_error)
             return None
         except httpx.HTTPStatusError as exc:
@@ -870,6 +933,14 @@ class LiteGeminiAnalyzer:
             elif not pet_type:
                 pet_type = "寵物" if has_pet else "無"
 
+        raw_tag = str(data.get("behavior_tag", "normal")).strip().lower() or "normal"
+        raw_sev = str(data.get("anomaly_severity", "none")).strip().lower()
+        is_anom = bool(data.get("is_anomaly", False))
+        if raw_sev not in {"urgent", "warning", "none"}:
+            raw_sev = "warning" if is_anom else "none"
+        if is_anom and raw_sev == "none":
+            raw_sev = "urgent" if raw_tag in {"vomit", "danger"} else "warning"
+
         return VisionAnalysis(
             has_pet=has_pet,
             pet_type=pet_type,
@@ -878,11 +949,181 @@ class LiteGeminiAnalyzer:
             matched_pets=matched_pets,
             posture=str(data.get("posture", "")).strip(),
             emotion=str(data.get("emotion", "")).strip(),
-            is_anomaly=bool(data.get("is_anomaly", False)),
+            is_anomaly=is_anom,
             anomaly_reason=str(data.get("anomaly_reason", "")).strip(),
             has_person=has_person,
             pet_is_moving=pet_is_moving,
+            behavior_tag=raw_tag,
+            anomaly_severity=raw_sev,
         )
+
+
+RMS_LEVEL_RE = re.compile(r"lavfi\.astats\.Overall\.RMS_level=([-\d\.]+)")
+
+
+def parse_ffmpeg_rms_db(line: str) -> float | None:
+    """從 FFmpeg astats/ametadata 輸出解析音訊 RMS 分貝值（dBFS），無效或靜音回傳 None。"""
+    m = RMS_LEVEL_RE.search(line)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    if val != val or val < -120.0 or val > 10.0:  # NaN 或異常值
+        return None
+    return val
+
+
+async def compress_jpeg_for_ai(data: bytes, max_width: int = 512) -> bytes:
+    """若參考照較大且環境有 FFmpeg，低耗能壓縮至 <= max_width 寬以加快 Gemini 上傳並避免逾時。"""
+    if len(data) <= 55_000:
+        return data
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-i",
+            "pipe:0",
+            "-vf",
+            f"scale='min({max_width},iw)':-2",
+            "-q:v",
+            "6",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(input=data), timeout=10.0)
+        if proc.returncode == 0 and out and len(out) < len(data):
+            return out
+    except Exception:
+        pass
+    return data
+
+
+async def build_daily_highlight(
+    clips_dir: Path,
+    date_str: str,
+    *,
+    max_clips: int = 6,
+    seg_seconds: int = 4,
+) -> tuple[Path | None, int]:
+    """將當日多支毛孩錄影自動剪輯拼接成一支低記憶體 15~25 秒精華短片（供 Telegram 播放）。"""
+    day_dir = clips_dir / date_str
+    if not day_dir.exists():
+        return None, 0
+    candidates = sorted(
+        [
+            p
+            for p in day_dir.glob("*.mp4")
+            if not p.name.startswith("highlight_") and p.stat().st_size >= 4096
+        ]
+    )
+    if not candidates:
+        return None, 0
+
+    if len(candidates) > max_clips:
+        step = (len(candidates) - 1) / max(1, max_clips - 1)
+        picked = [candidates[round(i * step)] for i in range(max_clips)]
+    else:
+        picked = candidates
+
+    out_path = day_dir / f"highlight_{date_str}.mp4"
+    with tempfile.TemporaryDirectory(prefix="pet_hl_") as tmp:
+        tmp_dir = Path(tmp)
+        seg_files: list[Path] = []
+        for idx, src in enumerate(picked):
+            seg = tmp_dir / f"seg_{idx:02d}.mp4"
+            cmd_seg = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-i",
+                str(src),
+                "-t",
+                str(seg_seconds),
+                "-vf",
+                "scale='min(640,iw)':-2,fps=15",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "30",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                str(seg),
+            ]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd_seg,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=45.0)
+                if proc.returncode == 0 and seg.exists() and seg.stat().st_size >= 1024:
+                    seg_files.append(seg)
+            except Exception:
+                continue
+
+        if not seg_files:
+            return None, 0
+
+        if len(seg_files) == 1:
+            out_path.write_bytes(seg_files[0].read_bytes())
+            return out_path, 1
+
+        list_file = tmp_dir / "concat.txt"
+        list_file.write_text(
+            "\n".join(f"file '{p.as_posix()}'" for p in seg_files) + "\n",
+            encoding="utf-8",
+        )
+        cmd_concat = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_file),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd_concat,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size >= 2048:
+                return out_path, len(seg_files)
+        except Exception:
+            pass
+    return None, 0
 
 
 async def scan_lan_tapo_cameras(

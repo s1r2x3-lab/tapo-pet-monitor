@@ -526,7 +526,178 @@ class TestNasLite(unittest.TestCase):
             live_frame,
         )
 
+    def test_pro_features_health_bark_danger_and_timeout_fallback(self) -> None:
+        import asyncio
+        import sys
+        import types
+        from datetime import timedelta
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from app.media import parse_ffmpeg_rms_db
+        from app.storage import classify_behavior_tag
+
+        # 1. Config persistence for Home/Away, Bark, Danger Fence, Highlight, Offline Alert
+        with tempfile.TemporaryDirectory() as tmp:
+            base = BaseSettings(
+                tapo_ip="192.168.0.35",
+                tapo_user="cam",
+                tapo_password="pw",
+                telegram_bot_token="tok",
+                telegram_chat_id=1001,
+                allowed_chat_ids={1001},
+                data_dir=tmp,
+                clips_dir=tmp,
+            )
+            store = LiteConfigStore(base)
+            cam2 = store.upsert_camera(name="陽台", ip="192.168.0.36")
+            store.set_presence_mode("home")
+            self.assertTrue(store.toggle_danger_camera(cam2.key))
+            self.assertTrue(store.toggle_danger_zone("left_area"))
+            store.config.bark_db_threshold = -28.0
+            store.config.bark_sustained_seconds = 5
+            store.config.daily_highlight_enabled = False
+            store.config.offline_alert_minutes = 5
+            store.save()
+
+            reloaded = LiteConfigStore(base)
+            self.assertEqual(reloaded.config.presence_mode, "home")
+            self.assertEqual(reloaded.config.danger_cameras, {cam2.key})
+            self.assertEqual(reloaded.config.danger_zones, {"left_area"})
+            self.assertEqual(reloaded.config.bark_db_threshold, -28.0)
+            self.assertEqual(reloaded.config.bark_sustained_seconds, 5)
+            self.assertFalse(reloaded.config.daily_highlight_enabled)
+            self.assertEqual(reloaded.config.offline_alert_minutes, 5)
+
+            # Removing camera cleans up danger_cameras
+            reloaded.remove_camera(cam2.key)
+            self.assertEqual(reloaded.config.danger_cameras, set())
+
+        # 2. FFmpeg audio RMS dB parser
+        self.assertAlmostEqual(
+            parse_ffmpeg_rms_db("lavfi.astats.Overall.RMS_level=-18.45") or 0.0,
+            -18.45,
+        )
+        self.assertIsNone(parse_ffmpeg_rms_db("lavfi.astats.Overall.RMS_level=-inf"))
+        self.assertIsNone(parse_ffmpeg_rms_db("frame:12 pts:12000"))
+
+        # 3. Behavior classification & VisionAnalysis anomaly_severity parsing
+        self.assertEqual(classify_behavior_tag(activity="正在喝水", zones=["水碗"]), "drink")
+        self.assertEqual(classify_behavior_tag(activity="疑似嘔吐", is_anomaly=True), "vomit")
+        parsed_urgent = LiteGeminiAnalyzer.parse_response(
+            '{"has_pet": true, "has_person": false, "matched_pets": ["Natasha"], '
+            '"pet_type": "Natasha", "behavior_tag": "vomit", "activity": "疑似嘔吐", '
+            '"is_anomaly": true, "anomaly_severity": "urgent", "anomaly_reason": "疑似乾嘔"}',
+            allowed_pets={"Natasha", "Wanda"},
+        )
+        self.assertIsNotNone(parsed_urgent)
+        assert parsed_urgent is not None
+        self.assertEqual(parsed_urgent.behavior_tag, "vomit")
+        self.assertEqual(parsed_urgent.anomaly_severity, "urgent")
+
+        # 4. 7-day veterinary health baseline anomaly warnings
+        storage = LiteEventStorage(":memory:", tz_name="Asia/Taipei")
+        try:
+            tz = resolve_tz("Asia/Taipei")
+            now = datetime(2026, 12, 31, 20, 0, tzinfo=tz)
+            # 過去 3 天基準：Natasha 每天喝水 1 次、吃飯 2 次；Wanda 每天吃飯 2 次
+            for d in (1, 2, 3):
+                day_dt = now - timedelta(days=d)
+                storage.add_event(
+                    timestamp=day_dt.timestamp(),
+                    pet_type="Natasha",
+                    zones=["客廳"],
+                    activity="喝水中",
+                    behavior_tag="drink",
+                )
+                for h in (9, 18):
+                    t_eat = day_dt.replace(hour=h).timestamp()
+                    storage.add_event(
+                        timestamp=t_eat,
+                        pet_type="Natasha、Wanda",
+                        zones=["餐廳"],
+                        activity="吃飯中",
+                        behavior_tag="eat",
+                    )
+            # 今日：Natasha 喝水 5 次（遠超 7 日均 1.0）＋ Wanda 今日 0 進食（晚上 20:00 應觸發提醒）
+            for i in range(5):
+                storage.add_event(
+                    timestamp=(now - timedelta(hours=i + 1)).timestamp(),
+                    pet_type="Natasha",
+                    zones=["客廳"],
+                    activity="喝水中",
+                    behavior_tag="drink",
+                )
+            storage.add_event(
+                timestamp=(now - timedelta(minutes=30)).timestamp(),
+                pet_type="Natasha",
+                zones=["客廳"],
+                activity="吃飯",
+                behavior_tag="eat",
+            )
+            summary = storage.compute_health_summary(["Natasha", "Wanda"], now=now, days=7)
+            self.assertEqual(summary["baseline_days"], 3)
+            warnings_joined = "\n".join(summary["warnings"])  # type: ignore[arg-type]
+            self.assertIn("Natasha", warnings_joined)
+            self.assertIn("飲水明顯偏多", warnings_joined)
+            self.assertIn("Wanda", warnings_joined)
+            self.assertIn("尚未紀錄到進食", warnings_joined)
+        finally:
+            storage.close()
+
+        # 5. Gemini ReadTimeout automatic fallback without overwriting user's saved model
+        fake_httpx = types.ModuleType("httpx")
+
+        class _TimeoutException(Exception):
+            pass
+
+        class _ReadTimeout(_TimeoutException):
+            pass
+
+        class _HTTPStatusError(Exception):
+            def __init__(self, response):
+                self.response = response
+
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.raise_for_status = MagicMock()
+        ok_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": '{"has_pet": true, "has_person": false, "matched_pets": ["Wanda"], "pet_type": "Wanda", "behavior_tag": "sleep", "activity": "趴睡", "summary": "Wanda在客廳趴睡"}'
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        fake_client = MagicMock()
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=False)
+        fake_client.post = AsyncMock(side_effect=[_ReadTimeout("timed out"), ok_resp])
+
+        fake_httpx.TimeoutException = _TimeoutException  # type: ignore[attr-defined]
+        fake_httpx.ReadTimeout = _ReadTimeout  # type: ignore[attr-defined]
+        fake_httpx.HTTPStatusError = _HTTPStatusError  # type: ignore[attr-defined]
+        fake_httpx.Timeout = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_httpx.AsyncClient = lambda **kw: fake_client  # type: ignore[attr-defined]
+
+        analyzer = LiteGeminiAnalyzer("dummy-key", "gemini-3.8-flash")
+        with patch.dict(sys.modules, {"httpx": fake_httpx}):
+            res = asyncio.run(
+                analyzer.analyze([b"\xff\xd8LIVE"], pet_profiles={"Natasha": "白", "Wanda": "黃"})
+            )
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertTrue(res.has_pet)
+        self.assertEqual(res.matched_pets, ["Wanda"])
+        # 暫時逾時備援不應蓋掉使用者選好的模型
+        self.assertEqual(analyzer.model, "gemini-3.8-flash")
+        self.assertEqual(fake_client.post.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

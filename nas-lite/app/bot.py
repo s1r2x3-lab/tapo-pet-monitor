@@ -50,7 +50,10 @@ from app.media import (
     LiteGeminiAnalyzer,
     TapoMediaClient,
     TapoOnvifPtzClient,
+    build_daily_highlight,
+    compress_jpeg_for_ai,
     evaluate_pet_only_filter,
+    parse_ffmpeg_rms_db,
     scan_lan_tapo_cameras,
 )
 from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion_with_ratio
@@ -100,6 +103,13 @@ class _CameraRuntime:
     last_check_ts: float = 0.0
     analyzing: bool = False
     last_event_summary: str = "尚無動態觸發"
+    audio_unsupported: bool = False
+    last_audio_db: float = -90.0
+    peak_audio_db: float = -90.0
+    bark_start_ts: float = 0.0
+    bark_last_loud_ts: float = 0.0
+    last_bark_alert_ts: float = 0.0
+    offline_alerted: bool = False
 
     def __post_init__(self) -> None:
         self.monitor_resume_event.set()
@@ -149,10 +159,11 @@ class LitePetMonitorBot:
             started_ts=time.time(),
         )
         self._seed_presence_from_today()
-
         self._app: Application | None = None
         self._daily_task: asyncio.Task[None] | None = None
         self._checkin_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._started_ts = time.time()
         self._muted_until = 0.0
         self._last_checkin_ts = time.time()
         self._ptz_scan_lock = asyncio.Lock()
@@ -170,6 +181,7 @@ class LitePetMonitorBot:
         self._peak_motion_ratio = 0.0
         self._motion_triggers = 0
         self._pet_alerts_sent = 0
+        self._bark_alerts_sent = 0
         self._skipped_count = 0
         self._last_event_summary = "尚無動態觸發"
 
@@ -283,11 +295,11 @@ class LitePetMonitorBot:
         if not pet_name:
             return
 
-        # 挑選寬度 <= 1024px 的適中解析度照片，兼顧辨識清晰度與低記憶體／低 Token
+        # 挑選寬度 <= 640px 的精簡清晰版本，並自動壓縮以兼顧認狗準確度與極速 Gemini 上傳
         photos = update.message.photo
         chosen = photos[-1]
         for p in reversed(photos):
-            if getattr(p, "width", 9999) <= 1024:
+            if getattr(p, "width", 9999) <= 640:
                 chosen = p
                 break
 
@@ -296,6 +308,7 @@ class LitePetMonitorBot:
             raw_bytes = bytes(await tg_file.download_as_bytearray())
             if not raw_bytes:
                 raise RuntimeError("下載照片內容為空")
+            raw_bytes = await compress_jpeg_for_ai(raw_bytes, max_width=512)
             self._save_pet_ref_bytes(pet_name, raw_bytes)
         except Exception as exc:
             await update.message.reply_text(
@@ -306,10 +319,213 @@ class LitePetMonitorBot:
 
         text, kb = self._render_pet_refs_menu()
         await update.message.reply_text(
-            f"✅ 已永久儲存 <b>【{html.escape(pet_name)}】</b> 專屬參考照（{len(raw_bytes) // 1024} KB）！之後每次 AI 辨識都會自動比對。\n\n{text}",
+            f"✅ 已永久儲存 <b>【{html.escape(pet_name)}】</b> 專屬參考照（{max(1, len(raw_bytes) // 1024)} KB）！之後每次 AI 辨識都會自動比對。\n\n{text}",
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
+
+    def _render_danger_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+        c = self.cfg
+        lines = [
+            "⚠️ <b>危險電子圍籬設定（陽台／禁區高優先級警戒）</b>",
+            "被標記為危險圍籬的鏡頭或區域，一旦偵測到狗狗進入：",
+            "• 🚨 <b>無視「在家模式」與「靜音」</b>立即發出高優先級警報＋自動錄影",
+            "• ⏱️ 冷卻時間自動縮短至最多 30 秒，防止危險動作漏拍",
+            "",
+            "<b>📷 危險警戒鏡頭（點擊開關）：</b>",
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        for cam in self._cams.values():
+            on = cam.entry.key in c.danger_cameras
+            lines.append(f"• {html.escape(cam.entry.name)}：{'🚨 警戒中' if on else '⬜ 一般'}")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{'🚨 警戒中：' if on else '⬜ 設為危險圍籬：'}{cam.entry.name}",
+                        callback_data=f"danger:cam:{cam.entry.key}",
+                    )
+                ]
+            )
+        if c.zones:
+            lines.append("")
+            lines.append("<b>📍 危險警戒區域（點擊開關）：</b>")
+            z_row: list[InlineKeyboardButton] = []
+            for zk, zv in c.zones.items():
+                on = zk in c.danger_zones
+                z_row.append(
+                    InlineKeyboardButton(
+                        f"{'🚨 ' if on else '⬜ '}{zv.name}",
+                        callback_data=f"danger:zone:{zk}",
+                    )
+                )
+                if len(z_row) == 2:
+                    rows.append(z_row)
+                    z_row = []
+            if z_row:
+                rows.append(z_row)
+        rows.append([InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main")])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    def _render_bark_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+        c = self.cfg
+        db_label = (
+            "靈敏（-28 dB）"
+            if c.bark_db_threshold <= -26.0
+            else ("嚴格（-16 dB）" if c.bark_db_threshold >= -18.0 else "標準（-22 dB）")
+        )
+        cam_audio_lines = []
+        for cam in self._cams.values():
+            if cam.audio_unsupported:
+                cam_audio_lines.append(f"• {html.escape(cam.entry.name)}：⚪ 無音軌（純影像監控）")
+            else:
+                cam_audio_lines.append(
+                    f"• {html.escape(cam.entry.name)}：即時 <code>{cam.last_audio_db:.1f} dB</code>（峰值 {cam.peak_audio_db:.1f} dB）"
+                )
+        text = (
+            "🔊 <b>吠叫／哀鳴聲響偵測（Tapo 麥克風單連線整合）</b>\n"
+            "利用既有 RTSP 串流同步監測音量，不額外佔用 Tapo 連線槽位。\n"
+            "連續大聲吠叫／哀鳴超過設定秒數時，自動截圖＋錄製含音訊短片＋AI 判讀原因！\n\n"
+            f"• 狀態：{'🟢 開啟' if c.bark_detect_enabled else '⚪ 關閉'}\n"
+            f"• 音量靈敏度：<b>{db_label}</b>\n"
+            f"• 持續秒數門檻：<b>{c.bark_sustained_seconds} 秒</b>（避免單聲雜音誤報）\n"
+            f"• 累計吠叫警示：<b>{self._bark_alerts_sent} 次</b>\n\n"
+            "<b>🎙️ 各鏡頭目前音量：</b>\n" + "\n".join(cam_audio_lines)
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"🔊 吠叫偵測：{'🟢 開啟中（點此關閉）' if c.bark_detect_enabled else '⚪ 已關閉（點此開啟）'}",
+                        callback_data="cfg:toggle_bark",
+                    )
+                ],
+                [
+                    InlineKeyboardButton("靈敏 -28dB", callback_data="bark:db:-28"),
+                    InlineKeyboardButton("標準 -22dB", callback_data="bark:db:-22"),
+                    InlineKeyboardButton("嚴格 -16dB", callback_data="bark:db:-16"),
+                ],
+                [
+                    InlineKeyboardButton("持續 5 秒", callback_data="bark:sec:5"),
+                    InlineKeyboardButton("持續 8 秒", callback_data="bark:sec:8"),
+                    InlineKeyboardButton("持續 12 秒", callback_data="bark:sec:12"),
+                ],
+                [InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main")],
+            ]
+        )
+        return text, kb
+
+    def _render_health_report_html(self, now: datetime | None = None) -> tuple[str, InlineKeyboardMarkup]:
+        cur = now.astimezone(self.tz) if now else datetime.now(self.tz)
+        pet_names = list(self.cfg.pet_profiles.keys())
+        summary = self.storage.compute_health_summary(pet_names, now=cur, days=7)
+        per_pet = summary["per_pet"]  # type: ignore[assignment]
+        warnings = summary["warnings"]  # type: ignore[assignment]
+        anomalies = summary["anomaly_records"]  # type: ignore[assignment]
+        baseline_days = int(summary["baseline_days"])  # type: ignore[arg-type]
+
+        lines = [
+            f"🩺 <b>毛孩 7 天獸醫健康趨勢摘要（{cur.strftime('%Y-%m-%d')}）</b>",
+            f"基準線統計天數：過去 <b>{baseline_days}</b> 天（累計 {summary['total_events']} 筆事件）",
+            "",
+        ]
+        if warnings:
+            lines.append("<b>⚠️ 獸醫級基準線異常提醒：</b>")
+            for w in warnings:
+                lines.append(f"• {w}")
+            lines.append("")
+        else:
+            lines.append("✅ <b>今日飲食、飲水、如廁與行為基準線皆無明顯異常</b>")
+            lines.append("")
+
+        for p_name, data in per_pet.items():  # type: ignore[union-attr]
+            t = data["today"]
+            avg = data["avg_7d"]
+            lines.append(f"🐶 <b>{html.escape(str(p_name))}</b>（今日 vs 7日日均）：")
+            lines.append(
+                f"  • 🍚 進食：<b>{t['eat']}</b> 次（均 {avg['eat']}）　💧 飲水：<b>{t['drink']}</b> 次（均 {avg['drink']}）"
+            )
+            lines.append(
+                f"  • 🧻 如廁：<b>{t['toilet']}</b> 次（均 {avg['toilet']}）　🔊 吠叫：<b>{t['bark']}</b> 次（均 {avg['bark']}）"
+            )
+            lines.append(
+                f"  • 😴 休息：<b>{t['sleep']}</b> 次　🏃 活動：<b>{t['play']}</b> 次　🚨 異常：<b>{t['anomaly']}</b> 次"
+            )
+
+        if anomalies:
+            lines.append("")
+            lines.append("<b>📋 近 7 天異常事件（看診時可直接給獸醫參考）：</b>")
+            for ev in anomalies[:6]:
+                ts_str = datetime.fromtimestamp(ev.timestamp, tz=self.tz).strftime("%m/%d %H:%M")
+                norm_name = self._normalize_pet_display(ev.pet_type)
+                reason = ev.anomaly_reason or ev.activity or ev.summary
+                lines.append(
+                    f"• {ts_str} <b>{html.escape(norm_name)}</b>：{html.escape(reason[:48])}"
+                )
+
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🎬 產生今日精華短片", callback_data="highlight:now"),
+                    InlineKeyboardButton("🐾 立即查毛孩現況", callback_data="pet:status_now"),
+                ],
+                [InlineKeyboardButton("⚙️ 設定中心", callback_data="cfg:main")],
+            ]
+        )
+        return "\n".join(lines), kb
+
+    async def _send_daily_highlight(
+        self,
+        chat_id: int | None = None,
+        *,
+        date_str: str | None = None,
+        notify_empty: bool = True,
+    ) -> bool:
+        if self._app is None:
+            return False
+        cur = datetime.now(self.tz)
+        d_str = date_str or cur.strftime("%Y-%m-%d")
+        recipients = [chat_id] if chat_id is not None else list(self.cfg.allowed_chat_ids)
+        hl_path, clip_count = await build_daily_highlight(
+            Path(self.settings.clips_dir), d_str, max_clips=6, seg_seconds=4
+        )
+        if hl_path is None or not hl_path.exists():
+            if notify_empty:
+                for cid in recipients:
+                    try:
+                        await self._app.bot.send_message(
+                            chat_id=cid,
+                            text=f"🎬 今日（{d_str}）尚無已存的毛孩短片可剪輯，待系統錄到新片段後再試！",
+                        )
+                    except Exception:
+                        pass
+            return False
+
+        caption = (
+            f"🎬 <b>今日毛孩精華縮時短片（{d_str}）</b>\n"
+            f"精選今日 <b>{clip_count}</b> 段精彩瞬間自動剪輯完成 🐾"
+        )
+        raw = hl_path.read_bytes()
+        for cid in recipients:
+            for attempt in range(2):
+                buf = io.BytesIO(raw)
+                buf.name = hl_path.name
+                try:
+                    await self._app.bot.send_video(
+                        chat_id=cid,
+                        video=buf,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        supports_streaming=True,
+                        write_timeout=90.0,
+                        read_timeout=60.0,
+                    )
+                    break
+                except Exception:
+                    if attempt == 0:
+                        await asyncio.sleep(1.5)
+                    else:
+                        logger.exception("傳送每日精華短片至 chat_id=%s 失敗", cid)
+        return True
 
     def _default_subnet_prefix(self) -> str:
         ip = self._active_tapo_ip()
@@ -479,7 +695,10 @@ class LitePetMonitorBot:
                 break
             stream_url = cam.media.rtsp_url("stream2")
             proc: asyncio.subprocess.Process | None = None
+            audio_task: asyncio.Task[None] | None = None
+            stderr_tail: list[str] = []
             got_any_frame = False
+            use_audio = self.cfg.bark_detect_enabled and not cam.audio_unsupported
             try:
                 cmd = [
                     "ffmpeg",
@@ -500,14 +719,40 @@ class LitePetMonitorBot:
                     "tcp",
                     "-i",
                     stream_url,
-                    "-vf",
-                    f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "gray",
-                    "pipe:1",
                 ]
+                if use_audio:
+                    cmd.extend(
+                        [
+                            "-map",
+                            "0:v:0",
+                            "-vf",
+                            f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "gray",
+                            "pipe:1",
+                            "-map",
+                            "0:a:0?",
+                            "-af",
+                            "asetnsamples=n=8000:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=/dev/stderr",
+                            "-f",
+                            "null",
+                            "-",
+                        ]
+                    )
+                else:
+                    cmd.extend(
+                        [
+                            "-vf",
+                            f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "gray",
+                            "pipe:1",
+                        ]
+                    )
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
@@ -515,6 +760,25 @@ class LitePetMonitorBot:
                 )
                 cam.monitor_proc = proc
                 assert proc.stdout is not None
+                if use_audio and proc.stderr is not None:
+
+                    async def _drain_audio_stderr(stream: asyncio.StreamReader) -> None:
+                        while True:
+                            raw_line = await stream.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line:
+                                continue
+                            db = parse_ffmpeg_rms_db(line)
+                            if db is not None:
+                                self._handle_audio_rms_sample(cam_key, db, time.time())
+                            elif not line.startswith("frame:"):
+                                stderr_tail.append(line)
+                                if len(stderr_tail) > 5:
+                                    stderr_tail.pop(0)
+
+                    audio_task = asyncio.create_task(_drain_audio_stderr(proc.stderr))
                 prev_frame: bytes | None = None
 
                 while cam_key in self._cams:
@@ -536,10 +800,14 @@ class LitePetMonitorBot:
                         retry_delay = 5.0
                         cam.stream_connected = True
                         logger.info(
-                            "[%s] 已連上 Tapo 子串流 (%s)，開始 1-FPS 輕量寵物動態偵測。",
+                            "[%s] 已連上 Tapo 子串流 (%s)，開始 1-FPS 輕量寵物動態%s偵測。",
                             cam.entry.name,
                             cam.media.current_ip,
+                            "＋吠叫聲響" if use_audio else "",
                         )
+                        if cam.offline_alerted:
+                            cam.offline_alerted = False
+                            asyncio.create_task(self._notify_camera_recovered(cam.entry.name, cam.media.current_ip))
 
                     if prev_frame is not None:
                         match, curr_ratio = evaluate_motion_with_ratio(
@@ -554,9 +822,21 @@ class LitePetMonitorBot:
                         self._last_motion_ratio = curr_ratio
                         self._peak_motion_ratio = max(self._peak_motion_ratio, curr_ratio)
                         if match is not None:
+                            is_danger_hit = (cam_key in self.cfg.danger_cameras) or bool(
+                                set(match.triggered_zones) & self.cfg.danger_zones
+                            )
+                            # 在家模式下僅保留危險電子圍籬觸發，省去一般走動洗版與 Gemini 額度
+                            if self.cfg.presence_mode == "home" and not is_danger_hit:
+                                prev_frame = frame
+                                continue
+                            eff_cd = (
+                                min(self.cfg.cooldown_seconds, 30)
+                                if is_danger_hit
+                                else self.cfg.cooldown_seconds
+                            )
                             if (
                                 not cam.analyzing
-                                and (now_ts - cam.last_alert_ts) >= self.cfg.cooldown_seconds
+                                and (now_ts - cam.last_alert_ts) >= eff_cd
                                 and (now_ts - cam.last_check_ts) >= 3.0
                             ):
                                 cam.analyzing = True
@@ -581,10 +861,17 @@ class LitePetMonitorBot:
                 if proc is not None:
                     if proc.returncode is None:
                         proc.kill()
-                    err_text = ""
+                    if audio_task is not None:
+                        audio_task.cancel()
+                        try:
+                            await asyncio.wait_for(audio_task, timeout=1.0)
+                        except Exception:
+                            pass
+                    err_text = " | ".join(stderr_tail)
                     paused_intentionally = not cam.monitor_resume_event.is_set()
                     if (
-                        proc.stderr is not None
+                        not use_audio
+                        and proc.stderr is not None
                         and not paused_intentionally
                         and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
                     ):
@@ -603,13 +890,23 @@ class LitePetMonitorBot:
                         and cam_key in self._cams
                         and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
                     ):
-                        retry_delay = min(60.0, retry_delay * 2.0)
-                        logger.warning(
-                            "[%s] Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
-                            cam.entry.name,
-                            err_text or "無資料",
-                            retry_delay,
-                        )
+                        if use_audio:
+                            # 若單連線音訊濾鏡失敗，立即自動退回純影像監控，絕不影響動態偵測
+                            cam.audio_unsupported = True
+                            retry_delay = 2.0
+                            logger.warning(
+                                "[%s] 音訊分析濾鏡啟動失敗（%s），自動退回純影像監控。",
+                                cam.entry.name,
+                                err_text or "無音軌",
+                            )
+                        else:
+                            retry_delay = min(60.0, retry_delay * 2.0)
+                            logger.warning(
+                                "[%s] Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
+                                cam.entry.name,
+                                err_text or "無資料",
+                                retry_delay,
+                            )
 
             if cam_key not in self._cams:
                 break
@@ -618,6 +915,149 @@ class LitePetMonitorBot:
                 await asyncio.sleep(0.5)
             else:
                 await asyncio.sleep(retry_delay)
+
+    def _handle_audio_rms_sample(self, cam_key: str, db: float, now_ts: float) -> bool:
+        """處理單秒音訊 RMS 分貝樣本；若連續大聲超過設定秒數則觸發吠叫警示。"""
+        cam = self._cams.get(cam_key)
+        if cam is None:
+            return False
+        cam.last_audio_db = db
+        if db > cam.peak_audio_db:
+            cam.peak_audio_db = db
+        if not self.cfg.bark_detect_enabled:
+            cam.bark_start_ts = 0.0
+            return False
+        if db >= self.cfg.bark_db_threshold:
+            if cam.bark_start_ts <= 0.0 or (now_ts - cam.bark_last_loud_ts) > 2.5:
+                cam.bark_start_ts = now_ts
+            cam.bark_last_loud_ts = now_ts
+            sustained = now_ts - cam.bark_start_ts
+            if sustained >= max(2, self.cfg.bark_sustained_seconds - 1):
+                is_danger = cam_key in self.cfg.danger_cameras
+                if self.cfg.presence_mode == "home" and not is_danger:
+                    cam.bark_start_ts = 0.0
+                    return False
+                bark_cd = max(45, self.cfg.cooldown_seconds * 2)
+                if not cam.analyzing and (now_ts - cam.last_bark_alert_ts) >= bark_cd:
+                    cam.bark_start_ts = 0.0
+                    cam.last_bark_alert_ts = now_ts
+                    cam.analyzing = True
+                    asyncio.create_task(
+                        self._run_bark_trigger(cam_key, db, int(round(sustained)) + 1)
+                    )
+                    return True
+        elif cam.bark_start_ts > 0.0 and (now_ts - cam.bark_last_loud_ts) > 2.5:
+            cam.bark_start_ts = 0.0
+        return False
+
+    async def _run_bark_trigger(self, cam_key: str, peak_db: float, duration_sec: int) -> None:
+        cam = self._cams.get(cam_key)
+        if cam is None:
+            return
+        try:
+            await self._handle_bark_trigger(cam_key, peak_db, duration_sec)
+        finally:
+            cam.analyzing = False
+
+    async def _handle_bark_trigger(self, cam_key: str, peak_db: float, duration_sec: int) -> None:
+        cam = self._cams.get(cam_key)
+        if self._app is None or cam is None:
+            return
+        cam_name = cam.entry.name
+        try:
+            image_bytes = await self._capture_snapshot_resilient(cam_key)
+        except Exception as exc:
+            logger.warning("[%s] 吠叫偵測截圖失敗：%s", cam_name, exc)
+            return
+
+        vision = None
+        if self.analyzer.enabled:
+            vision = await self.analyzer.analyze(
+                [image_bytes],
+                zone_hint=f"【{cam_name}】🔊 麥克風偵測到持續 {duration_sec} 秒明顯聲響（{peak_db:.1f} dB），請確認是否為狗狗吠叫、哀鳴或焦慮",
+                pet_profiles=self.cfg.pet_profiles,
+                pet_ref_images=self._load_pet_ref_images(),
+            )
+            # 嚴格防拍人：若有人在畫面中且開啟防拍人，略過（可能是人在講話）
+            if self.cfg.ignore_when_person_present and vision is not None and vision.has_person:
+                logger.info("[%s] 聲響觸發時偵測到人類入鏡，略過通知。", cam_name)
+                return
+
+        now_ts = time.time()
+        self._bark_alerts_sent += 1
+        pet_type = (
+            vision.pet_type
+            if (vision is not None and vision.has_pet and vision.pet_type)
+            else "、".join(self.cfg.pet_profiles.keys()) or "毛孩"
+        )
+        summary = (
+            vision.summary
+            if (vision is not None and vision.has_pet and vision.summary)
+            else f"於【{cam_name}】偵測到持續 {duration_sec} 秒大聲響（{peak_db:.1f} dB），可能為狗狗吠叫或哀鳴"
+        )
+        activity = (
+            vision.activity
+            if (vision is not None and vision.has_pet and vision.activity)
+            else "持續吠叫／哀鳴"
+        )
+        is_anomaly = bool(vision.is_anomaly) if vision is not None else False
+        event_id = self.storage.add_event(
+            timestamp=now_ts,
+            pet_type=pet_type,
+            zones=[cam_name, "聲響偵測"],
+            activity=activity,
+            summary=summary,
+            posture=vision.posture if vision else "",
+            emotion=vision.emotion if vision else "警戒",
+            is_anomaly=is_anomaly,
+            anomaly_reason=vision.anomaly_reason if (vision and is_anomaly) else "",
+            behavior_tag="bark",
+        )
+        if self.is_muted() and not is_anomaly:
+            return
+
+        time_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M:%S")
+        caption = (
+            f"🔊 <b>【吠叫／哀鳴警示・{html.escape(cam_name)}】</b>\n"
+            f"🕒 時間：{time_str}　🎙️ 持續 <b>{duration_sec} 秒</b>（音量 <code>{peak_db:.1f} dB</code>）\n"
+            f"🐶 對象：<b>{html.escape(pet_type)}</b>\n"
+            f"🤖 AI 判讀：{html.escape(summary)}\n"
+            "🎬 正在同步錄製含音訊短片，馬上送達給你聽現場聲音..."
+        )
+        for cid in list(self.cfg.allowed_chat_ids):
+            try:
+                await self._send_photo_safe(
+                    chat_id=cid,
+                    image_bytes=image_bytes,
+                    filename=f"bark_{cam.entry.key}_{event_id}.jpg",
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                logger.exception("傳送吠叫截圖至 chat_id=%s 失敗", cid)
+
+        asyncio.create_task(
+            self._record_and_send_clip(
+                event_id,
+                f"🔊 {pet_type}吠叫",
+                cam_name,
+                cam_key=cam.entry.key,
+            )
+        )
+
+    async def _notify_camera_recovered(self, cam_name: str, cam_ip: str) -> None:
+        if self._app is None:
+            return
+        now_str = datetime.now(self.tz).strftime("%H:%M:%S")
+        text = (
+            f"✅ <b>【鏡頭恢復連線】{html.escape(cam_name)}</b>（<code>{html.escape(cam_ip)}</code>）\n"
+            f"🕒 恢復時間：{now_str}，已重新啟動 1-FPS 即時監控！"
+        )
+        for cid in list(self.cfg.allowed_chat_ids):
+            try:
+                await self._app.bot.send_message(chat_id=cid, text=text, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
 
     async def _run_motion_trigger(self, cam_key: str, zone_keys: list[str], ratio: float) -> None:
         cam = self._cams.get(cam_key)
@@ -716,6 +1156,8 @@ class LitePetMonitorBot:
             logger.info("[%s] 已略過本次動態觸發：%s", cam_name, detail_reason)
             return
 
+        behavior_tag = ""
+        anomaly_severity = "none"
         if vision is not None:
             pet_type = vision.pet_type or "寵物"
             activity = vision.activity
@@ -724,6 +1166,13 @@ class LitePetMonitorBot:
             emotion = vision.emotion
             is_anomaly = vision.is_anomaly
             anomaly_reason = vision.anomaly_reason
+            behavior_tag = vision.behavior_tag
+            anomaly_severity = vision.anomaly_severity
+
+        is_danger_hit = (cam.entry.key in self.cfg.danger_cameras) or bool(
+            set(zone_keys) & self.cfg.danger_zones
+        )
+        is_urgent = is_danger_hit or anomaly_severity == "urgent" or behavior_tag in {"vomit", "danger"}
 
         now_ts = time.time()
         cam.last_alert_ts = now_ts
@@ -751,16 +1200,21 @@ class LitePetMonitorBot:
             summary=summary,
             posture=posture,
             emotion=emotion,
-            is_anomaly=is_anomaly,
-            anomaly_reason=anomaly_reason,
+            is_anomaly=is_anomaly or is_danger_hit,
+            anomaly_reason=anomaly_reason or (f"進入危險圍籬（{zone_hint}）" if is_danger_hit else ""),
+            behavior_tag="danger" if is_danger_hit else behavior_tag,
         )
 
-        # 異常警示不受靜音限制，確保拆家／打架／身體不適能即時通知主人
-        if self.is_muted() and not is_anomaly:
+        # 危險電子圍籬與異常警示不受靜音或在家模式限制，確保即時保護毛孩
+        if (self.is_muted() or self.cfg.presence_mode == "home") and not (is_anomaly or is_urgent):
             return
 
         time_str = datetime.fromtimestamp(now_ts, tz=self.tz).strftime("%H:%M:%S")
-        if is_anomaly:
+        if is_danger_hit:
+            title = f"🚨⚠️ <b>【危險圍籬警報・{html.escape(cam_name)}】{html.escape(pet_type)}進入警戒區！</b>"
+        elif is_urgent:
+            title = f"🚨 <b>【緊急異常警報・{html.escape(cam_name)}】{html.escape(pet_type)}需立即查看！</b>"
+        elif is_anomaly:
             title = f"🚨 <b>【異常警示・{html.escape(cam_name)}】{html.escape(pet_type)}出現異常狀態！</b>"
         else:
             title = f"🐾 <b>偵測到【{html.escape(pet_type)}】於【{html.escape(zone_hint)}】活動</b>"
@@ -814,7 +1268,7 @@ class LitePetMonitorBot:
             except Exception:
                 logger.exception("傳送截圖至 chat_id=%s 失敗", cid)
 
-        if self.cfg.auto_record_clip or is_anomaly:
+        if self.cfg.auto_record_clip or is_anomaly or is_urgent:
             asyncio.create_task(
                 self._record_and_send_clip(event_id, pet_type, zone_hint, cam_key=cam.entry.key)
             )
@@ -902,10 +1356,54 @@ class LitePetMonitorBot:
                         await self._app.bot.send_message(
                             chat_id=cid, text=summary, parse_mode=ParseMode.HTML
                         )
+                    if self.cfg.daily_highlight_enabled:
+                        asyncio.create_task(
+                            self._send_daily_highlight(
+                                chat_id=None, date_str=today_key, notify_empty=False
+                            )
+                        )
             except asyncio.CancelledError:
                 break
             except Exception:
                 logger.exception("每日日報排程異常")
+
+    async def _camera_watchdog_loop(self) -> None:
+        """背景巡檢每台攝影機連線心跳，斷線超過設定分鐘數即主動推播通知。"""
+        while True:
+            try:
+                await asyncio.sleep(30)
+                threshold_min = self.cfg.offline_alert_minutes
+                if threshold_min <= 0 or not self._app:
+                    continue
+                now = time.time()
+                # 啟動前 2 分鐘緩衝，避免重啟初期誤報
+                if (now - self._started_ts) < 120:
+                    continue
+                for cam in list(self._cams.values()):
+                    if not cam.monitor_resume_event.is_set():
+                        continue
+                    ref_ts = cam.last_frame_ts if cam.last_frame_ts > 0 else self._started_ts
+                    gap = now - ref_ts
+                    if gap >= threshold_min * 60 and not cam.offline_alerted:
+                        cam.offline_alerted = True
+                        mins = int(gap // 60)
+                        text = (
+                            f"⚠️ <b>【鏡頭斷線警報】{html.escape(cam.entry.name)}</b>"
+                            f"（<code>{html.escape(cam.media.current_ip)}</code>）\n"
+                            f"已超過 <b>{mins} 分鐘</b> 未收到即時畫面！\n"
+                            "請確認該台 Tapo 電源或 Wi-Fi 訊號，系統將持續在背景自動重連，恢復時會主動通知。"
+                        )
+                        for cid in list(self.cfg.allowed_chat_ids):
+                            try:
+                                await self._app.bot.send_message(
+                                    chat_id=cid, text=text, parse_mode=ParseMode.HTML
+                                )
+                            except Exception:
+                                pass
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("攝影機斷線監測排程異常")
 
     # ------------------------------------------------------------------
     # 定時在鏡巡檢、離鏡提醒、即時現況查詢與 PTZ 左右掃描找狗狗
@@ -917,6 +1415,8 @@ class LitePetMonitorBot:
                 await asyncio.sleep(60)
                 interval_min = self.cfg.checkin_interval_minutes
                 if interval_min <= 0 or not self._app:
+                    continue
+                if self.cfg.presence_mode == "home":
                     continue
                 if not self.analyzer.enabled or not self._stream_connected:
                     continue
@@ -1536,6 +2036,27 @@ class LitePetMonitorBot:
             for k, v in emotion_counts.most_common():
                 lines.append(f"• {html.escape(k)}：{v} 次")
 
+        # 獸醫級 7 天健康基準線對比摘要
+        health = self.storage.compute_health_summary(
+            list(self.cfg.pet_profiles.keys()), now=cur, days=7
+        )
+        per_pet = health["per_pet"]  # type: ignore[assignment]
+        warnings = health["warnings"]  # type: ignore[assignment]
+        lines.append("")
+        lines.append("<b>🩺 飲食／飲水／如廁健康指標（今日 vs 7日均）：</b>")
+        for p_name, data in per_pet.items():  # type: ignore[union-attr]
+            t = data["today"]
+            avg = data["avg_7d"]
+            lines.append(
+                f"• <b>{html.escape(str(p_name))}</b>：🍚進食 {t['eat']}({avg['eat']})　"
+                f"💧飲水 {t['drink']}({avg['drink']})　🧻如廁 {t['toilet']}({avg['toilet']})　🔊吠叫 {t['bark']}"
+            )
+        if warnings:
+            lines.append("")
+            lines.append("<b>⚠️ 7 天基準線異常提醒：</b>")
+            for w in warnings[:4]:
+                lines.append(f"• {w}")
+
         if anomalies:
             lines.append("")
             lines.append("<b>🚨 異常紀錄：</b>")
@@ -1587,28 +2108,53 @@ class LitePetMonitorBot:
         pet_total = len(c.pet_profiles)
         checkin_desc = f"每 <b>{c.checkin_interval_minutes} 分鐘</b>" if c.checkin_interval_minutes > 0 else "⚪ 關閉"
         oov_desc = f"超過 <b>{c.out_of_view_alert_minutes} 分鐘</b>提醒" if c.out_of_view_alert_minutes > 0 else "⚪ 關閉"
+        mode_desc = (
+            "🚗 <b>外出警戒</b>（全自動動態＋吠叫＋巡檢）"
+            if c.presence_mode == "away"
+            else "🏠 <b>在家模式</b>（靜音省額度，僅保留危險圍籬＆手動查）"
+        )
+        bark_desc = (
+            f"🟢 開啟（{c.bark_db_threshold:.0f} dB / 持續 {c.bark_sustained_seconds} 秒）"
+            if c.bark_detect_enabled
+            else "⚪ 關閉"
+        )
+        danger_labels = [
+            self._cams[k].entry.name for k in sorted(c.danger_cameras) if k in self._cams
+        ] + [c.zones[k].name for k in sorted(c.danger_zones) if k in c.zones]
+        danger_desc = "、".join(danger_labels) if danger_labels else "尚未指定（建議設「陽台」）"
+        offline_desc = f"斷線 {c.offline_alert_minutes} 分鐘通知" if c.offline_alert_minutes > 0 else "⚪ 關閉"
+
         text = (
             "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
             "（所有調整皆立即生效並永久保存於 NAS）\n\n"
+            f"• 守護模式：{mode_desc}\n"
             f"• 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_desc)}）\n"
             f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
-            f"• 狗狗專屬參考照：<b>{ref_count}/{pet_total} 隻</b>（上傳正面照可大幅提升認狗準確率）\n"
+            f"• 狗狗專屬參考照：<b>{ref_count}/{pet_total} 隻</b>（上傳正面照大幅提升認狗準確率）\n"
             f"• AI 辨識模型：<code>{html.escape(self.analyzer.model)}</code>\n"
+            f"• 吠叫／哀鳴偵測：{bark_desc}\n"
+            f"• 危險電子圍籬：{html.escape(danger_desc)}\n"
+            f"• 每日精華短片：{'🟢 開啟（隨日報自動剪輯）' if c.daily_highlight_enabled else '⚪ 關閉'}\n"
+            f"• 鏡頭斷線主動告警：{offline_desc}\n"
             f"• 防拍人保護：{person_desc}\n"
             f"• 定時在鏡巡檢：{checkin_desc}（平安照片：{'開' if c.checkin_send_periodic_photo else '關'}）\n"
             f"• 離鏡太久提醒：{oov_desc}\n"
             f"• AI 分析模式：{'🎞️ 3連拍動作判斷' if c.burst_analysis_enabled else '📸 單張快速判斷'}\n"
-            f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>（越低越靈敏）\n"
-            f"• 防洗版冷卻時間：<b>{c.cooldown_seconds} 秒</b>\n"
+            f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>　冷卻：<b>{c.cooldown_seconds} 秒</b>\n"
             f"• 自動錄製短片：{'🟢 開啟' if c.auto_record_clip else '⚪ 關閉'}（<b>{c.clip_duration_seconds} 秒</b>）\n"
             f"• 監控區域：{html.escape(zones_desc)}\n"
             f"• Gemini 行為判讀：{ai_desc}\n"
-            f"• 每日定時日報：{c.daily_report_time or '關閉'}\n"
-            f"• 授權 iPhone / 群組數：<b>{len(c.allowed_chat_ids)}</b>\n\n"
-            "💡 更改狗狗名稱：<code>/setpets Natasha:白色毛色的狗狗,Wanda:黃色或米黃色毛色的狗狗</code>"
+            f"• 每日定時日報：{c.daily_report_time or '關閉'}　授權成員：<b>{len(c.allowed_chat_ids)}</b>"
         )
         kb = InlineKeyboardMarkup(
             [
+                [
+                    InlineKeyboardButton(
+                        "🏠 切「在家模式」" if c.presence_mode == "away" else "🚗 切「外出警戒」",
+                        callback_data="cfg:toggle_mode",
+                    ),
+                    InlineKeyboardButton("🩺 7天看診健康摘要", callback_data="health:show"),
+                ],
                 [
                     InlineKeyboardButton(
                         "⚡ 一鍵高頻即時追蹤（5分巡檢＋15秒冷卻＋影片）",
@@ -1620,6 +2166,26 @@ class LitePetMonitorBot:
                     InlineKeyboardButton(
                         f"🐶 狗狗參考照（{ref_count}/{pet_total}）",
                         callback_data="petref:menu",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        f"🔊 吠叫偵測：{'開' if c.bark_detect_enabled else '關'}",
+                        callback_data="bark:menu",
+                    ),
+                    InlineKeyboardButton(
+                        f"⚠️ 危險圍籬（{len(danger_labels)}）",
+                        callback_data="danger:menu",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        f"🎬 每日精華：{'開' if c.daily_highlight_enabled else '關'}",
+                        callback_data="cfg:toggle_highlight",
+                    ),
+                    InlineKeyboardButton(
+                        f"📡 斷線告警：{c.offline_alert_minutes}分" if c.offline_alert_minutes > 0 else "📡 斷線告警：關",
+                        callback_data="cfg:cycle_offline",
                     ),
                 ],
                 [
@@ -1642,7 +2208,7 @@ class LitePetMonitorBot:
                         callback_data="cfg:toggle_checkin_photo",
                     ),
                     InlineKeyboardButton(
-                        f"🎬 自動錄影：{'開' if c.auto_record_clip else '關'}",
+                        f"🎥 自動錄影：{'開' if c.auto_record_clip else '關'}",
                         callback_data="cfg:toggle_rec",
                     ),
                 ],
@@ -1668,7 +2234,7 @@ class LitePetMonitorBot:
 
     def _main_icon_keyboard(self) -> ReplyKeyboardMarkup:
         """常駐於 Telegram 底部的 ICON 快捷選單（免打指令直接點）。"""
-        mute_btn = "🔔 恢復通知" if self.is_muted() else "🔕 靜音 30 分"
+        mode_btn = "🚗 外出警戒中" if self.cfg.presence_mode == "away" else "🏠 在家靜音中"
         return ReplyKeyboardMarkup(
             [
                 [
@@ -1683,12 +2249,12 @@ class LitePetMonitorBot:
                 ],
                 [
                     KeyboardButton("🐶 今日紀錄"),
+                    KeyboardButton("🩺 健康摘要"),
                     KeyboardButton("⚙️ 設定中心"),
-                    KeyboardButton(mute_btn),
                 ],
                 [
-                    KeyboardButton("🩺 系統狀態"),
-                    KeyboardButton("👨‍👩‍👧 家人共用"),
+                    KeyboardButton(mode_btn),
+                    KeyboardButton("📡 系統狀態"),
                     KeyboardButton("🔄 線上更新"),
                 ],
             ],
@@ -1709,7 +2275,7 @@ class LitePetMonitorBot:
             "🐾 <b>Tapo × QNAP TS-131P 寵物監控已就緒</b>\n"
             f"📷 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_str)}）\n"
             f"🎯 目前鎖定辨識：<b>{html.escape(pets_str)}</b>\n\n"
-            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能隨時查在鏡現況、掃描找狗狗、新增攝影機 IP、看即時畫面、調設定與更新！"
+            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能隨時查在鏡現況、健康摘要、切換在家/外出、找狗狗、調設定與更新！"
         )
         if update.message:
             await update.message.reply_text(
@@ -1729,6 +2295,41 @@ class LitePetMonitorBot:
             asyncio.create_task(self._run_ptz_find_pets(update.effective_chat.id))
 
     @_authorized_only
+    async def cmd_health(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.message:
+            text, kb = self._render_health_report_html()
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    @_authorized_only
+    async def cmd_home(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self.store.set_presence_mode("home")
+        if update.message:
+            await update.message.reply_text(
+                "🏠 已切換為 <b>【在家模式】</b>\n"
+                "一般走動與定時巡檢將暫停推播（省 Gemini 額度不洗版），但仍保留 <b>危險電子圍籬</b> 與所有手動查詢功能！",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_icon_keyboard(),
+            )
+
+    @_authorized_only
+    async def cmd_away(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self.store.set_presence_mode("away")
+        if update.message:
+            await update.message.reply_text(
+                "🚗 已切換為 <b>【外出警戒模式】</b>\n"
+                "3 鏡頭全自動寵物動態追蹤、吠叫聲響偵測、定時巡檢與異常警報已全面啟動！",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_icon_keyboard(),
+            )
+
+    @_authorized_only
+    async def cmd_highlight(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id  # type: ignore[union-attr]
+        if update.message:
+            await update.message.reply_text("🎬 正在為你剪輯今日毛孩精華縮時短片，請稍候約 15~30 秒...")
+        asyncio.create_task(self._send_daily_highlight(chat_id=chat_id, notify_empty=True))
+
+    @_authorized_only
     async def handle_icon_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.message.text:
             return
@@ -1743,10 +2344,14 @@ class LitePetMonitorBot:
             "🎬 錄製短片",
             "🕹️ 轉動鏡頭",
             "🐶 今日紀錄",
+            "🩺 健康摘要",
             "⚙️ 設定中心",
+            "🚗 外出警戒中",
+            "🏠 在家靜音中",
             "🔕 靜音 30 分",
             "🔔 恢復通知",
             "🩺 系統狀態",
+            "📡 系統狀態",
             "👨‍👩‍👧 家人共用",
             "🔄 線上更新",
         }
@@ -1783,6 +2388,7 @@ class LitePetMonitorBot:
                         )
                     ]
                 )
+            rows.append([InlineKeyboardButton("🎞️ 產生今日毛孩精華短片", callback_data="highlight:now")])
             rows.append([InlineKeyboardButton("📂 重看最近一次短片", callback_data="last_clip")])
             await update.message.reply_text(
                 "🎬 <b>選擇短片操作</b>",
@@ -1793,8 +2399,14 @@ class LitePetMonitorBot:
             await self.cmd_ptz(update, context)
         elif label == "🐶 今日紀錄":
             await self.cmd_today(update, context)
+        elif label == "🩺 健康摘要":
+            await self.cmd_health(update, context)
         elif label == "⚙️ 設定中心":
             await self.cmd_settings(update, context)
+        elif label == "🚗 外出警戒中":
+            await self.cmd_home(update, context)
+        elif label == "🏠 在家靜音中":
+            await self.cmd_away(update, context)
         elif label == "🔕 靜音 30 分":
             self._muted_until = time.time() + 30 * 60
             until_str = datetime.fromtimestamp(self._muted_until, tz=self.tz).strftime("%H:%M")
@@ -1809,7 +2421,7 @@ class LitePetMonitorBot:
                 "🔔 已恢復即時推播通知！",
                 reply_markup=self._main_icon_keyboard(),
             )
-        elif label == "🩺 系統狀態":
+        elif label in {"🩺 系統狀態", "📡 系統狀態"}:
             await self.cmd_status(update, context)
         elif label == "👨‍👩‍👧 家人共用":
             await self.cmd_members(update, context)
@@ -1918,8 +2530,18 @@ class LitePetMonitorBot:
     @_authorized_only
     async def cmd_today(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message:
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🩺 7天看診健康摘要", callback_data="health:show"),
+                        InlineKeyboardButton("🎬 產生今日精華短片", callback_data="highlight:now"),
+                    ]
+                ]
+            )
             await update.message.reply_text(
-                self._format_today(self.storage.get_today_events()), parse_mode=ParseMode.HTML
+                self._format_today(self.storage.get_today_events()),
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
             )
 
     @_authorized_only
@@ -3300,6 +3922,97 @@ class LitePetMonitorBot:
             await q.answer()
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_mode":
+            new_mode = "home" if self.cfg.presence_mode == "away" else "away"
+            self.store.set_presence_mode(new_mode)
+            label = "🏠 已切換「在家模式」（靜音省額度，僅保留危險圍籬）" if new_mode == "home" else "🚗 已切換「外出警戒模式」（全自動監控啟動）"
+            await q.answer(label, show_alert=True)
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            if self._app:
+                try:
+                    await self._app.bot.send_message(
+                        chat_id=cid,
+                        text=label,
+                        reply_markup=self._main_icon_keyboard(),
+                    )
+                except Exception:
+                    pass
+        elif data == "health:show":
+            await q.answer()
+            t, kb = self._render_health_report_html()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "highlight:now":
+            await q.answer("🎬 正在為你剪輯今日毛孩精華短片（約 15~30 秒）...", show_alert=True)
+            asyncio.create_task(self._send_daily_highlight(chat_id=cid, notify_empty=True))
+        elif data == "bark:menu":
+            await q.answer()
+            t, kb = self._render_bark_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_bark":
+            self.cfg.bark_detect_enabled = not self.cfg.bark_detect_enabled
+            self.store.save()
+            for cam in self._cams.values():
+                if self.cfg.bark_detect_enabled:
+                    cam.audio_unsupported = False
+                self._restart_camera_stream(cam)
+            await q.answer(
+                "🔊 已開啟吠叫／哀鳴聲響偵測" if self.cfg.bark_detect_enabled else "⚪ 已關閉吠叫偵測"
+            )
+            t, kb = self._render_bark_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("bark:db:"):
+            self.cfg.bark_db_threshold = float(data.split(":", 2)[2])
+            self.store.save()
+            await q.answer(f"已調整吠叫音量門檻為 {self.cfg.bark_db_threshold:.0f} dB")
+            t, kb = self._render_bark_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("bark:sec:"):
+            self.cfg.bark_sustained_seconds = int(data.split(":", 2)[2])
+            self.store.save()
+            await q.answer(f"已調整吠叫持續秒數門檻為 {self.cfg.bark_sustained_seconds} 秒")
+            t, kb = self._render_bark_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "danger:menu":
+            await q.answer()
+            t, kb = self._render_danger_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("danger:cam:"):
+            ck = data.split(":", 2)[2]
+            enabled = self.store.toggle_danger_camera(ck)
+            cam_obj = self._cams.get(ck)
+            cname = cam_obj.entry.name if cam_obj else ck
+            await q.answer(f"{'🚨 已將【' + cname + '】設為危險電子圍籬' if enabled else '已解除【' + cname + '】危險圍籬'}")
+            t, kb = self._render_danger_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("danger:zone:"):
+            zk = data.split(":", 2)[2]
+            enabled = self.store.toggle_danger_zone(zk)
+            zname = self.cfg.zones[zk].name if zk in self.cfg.zones else zk
+            await q.answer(f"{'🚨 已將【' + zname + '】設為危險圍籬' if enabled else '已解除【' + zname + '】危險圍籬'}")
+            t, kb = self._render_danger_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:toggle_highlight":
+            self.cfg.daily_highlight_enabled = not self.cfg.daily_highlight_enabled
+            self.store.save()
+            await q.answer(
+                "🎬 已開啟每日精華短片（隨日報自動剪輯）"
+                if self.cfg.daily_highlight_enabled
+                else "⚪ 已關閉每日精華短片"
+            )
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:cycle_offline":
+            cycle = [0, 3, 5, 10]
+            cur_val = self.cfg.offline_alert_minutes
+            nxt = cycle[(cycle.index(cur_val) + 1) % len(cycle)] if cur_val in cycle else 3
+            self.cfg.offline_alert_minutes = nxt
+            self.store.save()
+            await q.answer(
+                f"📡 鏡頭斷線告警：{nxt} 分鐘未回傳畫面即通知" if nxt > 0 else "⚪ 已關閉鏡頭斷線告警"
+            )
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_model":
             await q.answer()
             t, kb = self._render_model_menu()
@@ -3553,6 +4266,10 @@ class LitePetMonitorBot:
             [
                 BotCommand("start", "🐾 顯示底部 ICON 快捷選單"),
                 BotCommand("where", "🐾 立即查 Natasha/Wanda 在鏡現況"),
+                BotCommand("health", "🩺 7 天看診用健康趨勢摘要"),
+                BotCommand("home", "🏠 切換「在家模式」（靜音省額度）"),
+                BotCommand("away", "🚗 切換「外出警戒模式」（全啟動）"),
+                BotCommand("highlight", "🎬 立即剪輯今日毛孩精華短片"),
                 BotCommand("find", "🔍 全部鏡頭左右掃描找狗狗"),
                 BotCommand("snap", "📸 查看全部或指定鏡頭即時畫面"),
                 BotCommand("clip", "🎬 觀看或錄製短片"),
@@ -3572,13 +4289,14 @@ class LitePetMonitorBot:
                 BotCommand("mute", "🔕 暫停推播通知"),
                 BotCommand("unmute", "🔔 恢復推播通知"),
                 BotCommand("update", "🔄 從 GitHub 一鍵更新"),
-                BotCommand("status", "🩺 檢查系統狀態"),
+                BotCommand("status", "📡 檢查系統狀態"),
             ]
         )
         for cam_key in list(self._cams.keys()):
             self._start_camera_monitor(cam_key)
         self._daily_task = asyncio.create_task(self._daily_report_loop())
         self._checkin_task = asyncio.create_task(self._checkin_loop())
+        self._watchdog_task = asyncio.create_task(self._camera_watchdog_loop())
 
         icon_flag = Path(self.settings.data_dir) / ".icon_menu_v2_sent"
         if not icon_flag.exists():
@@ -3590,8 +4308,7 @@ class LitePetMonitorBot:
                         chat_id=cid,
                         text=(
                             "🐾 <b>在鏡監控與找狗狗功能已升級！</b>\n"
-                            "底部選單已新增「<b>🐾 寵物現況</b>」與「<b>🔍 掃描找狗狗</b>」，"
-                            "系統也會每 30 分鐘自動巡檢，超過 60 分鐘未看到狗狗會主動提醒你 👇"
+                            "底部選單已新增「<b>🐾 寵物現況</b>」、「<b>🩺 健康摘要</b>」與「<b>🚗 外出／🏠 在家切換</b>」 👇"
                         ),
                         parse_mode=ParseMode.HTML,
                         reply_markup=self._main_icon_keyboard(),
@@ -3619,6 +4336,8 @@ class LitePetMonitorBot:
             self._daily_task.cancel()
         if self._checkin_task:
             self._checkin_task.cancel()
+        if self._watchdog_task:
+            self._watchdog_task.cancel()
         self.storage.close()
 
     def run(self) -> None:
@@ -3641,6 +4360,10 @@ class LitePetMonitorBot:
             ("start", self.cmd_start),
             ("help", self.cmd_start),
             ("where", self.cmd_where),
+            ("health", self.cmd_health),
+            ("home", self.cmd_home),
+            ("away", self.cmd_away),
+            ("highlight", self.cmd_highlight),
             ("find", self.cmd_find),
             ("settings", self.cmd_settings),
             ("snap", self.cmd_snap),

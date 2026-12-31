@@ -194,6 +194,14 @@ class LiteRuntimeConfig:
     pet_ref_photos: dict[str, str] = field(default_factory=dict)
     zones: dict[str, ZoneRect] = field(default_factory=dict)
     watch_zones: set[str] = field(default_factory=set)  # 空集合代表全畫面偵測
+    presence_mode: str = "away"  # "away" 外出警戒 / "home" 在家模式
+    bark_detect_enabled: bool = True
+    bark_db_threshold: float = -22.0  # -28 靈敏 / -22 標準 / -16 嚴格
+    bark_sustained_seconds: int = 8
+    danger_cameras: set[str] = field(default_factory=set)
+    danger_zones: set[str] = field(default_factory=set)
+    daily_highlight_enabled: bool = True
+    offline_alert_minutes: int = 3  # 0 代表關閉鏡頭斷線告警
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -217,6 +225,14 @@ class LiteRuntimeConfig:
             "pet_ref_photos": dict(self.pet_ref_photos),
             "zones": {k: v.to_dict() for k, v in self.zones.items()},
             "watch_zones": sorted(self.watch_zones),
+            "presence_mode": self.presence_mode,
+            "bark_detect_enabled": self.bark_detect_enabled,
+            "bark_db_threshold": self.bark_db_threshold,
+            "bark_sustained_seconds": self.bark_sustained_seconds,
+            "danger_cameras": sorted(self.danger_cameras),
+            "danger_zones": sorted(self.danger_zones),
+            "daily_highlight_enabled": self.daily_highlight_enabled,
+            "offline_alert_minutes": self.offline_alert_minutes,
         }
 
 
@@ -358,6 +374,26 @@ class LiteConfigStore:
                 self.config.zones = loaded_zones
         if "watch_zones" in raw and isinstance(raw["watch_zones"], list):
             self.config.watch_zones = {str(x).strip().lower() for x in raw["watch_zones"] if str(x).strip()}
+        if "presence_mode" in raw and str(raw["presence_mode"]).strip() in {"away", "home"}:
+            self.config.presence_mode = str(raw["presence_mode"]).strip()
+        if "bark_detect_enabled" in raw:
+            self.config.bark_detect_enabled = bool(raw["bark_detect_enabled"])
+        if "bark_db_threshold" in raw:
+            self.config.bark_db_threshold = max(-45.0, min(-5.0, float(raw["bark_db_threshold"])))
+        if "bark_sustained_seconds" in raw:
+            self.config.bark_sustained_seconds = max(2, min(60, int(raw["bark_sustained_seconds"])))
+        if "danger_cameras" in raw and isinstance(raw["danger_cameras"], list):
+            self.config.danger_cameras = {
+                str(x).strip().lower() for x in raw["danger_cameras"] if str(x).strip()
+            }
+        if "danger_zones" in raw and isinstance(raw["danger_zones"], list):
+            self.config.danger_zones = {
+                str(x).strip().lower() for x in raw["danger_zones"] if str(x).strip()
+            }
+        if "daily_highlight_enabled" in raw:
+            self.config.daily_highlight_enabled = bool(raw["daily_highlight_enabled"])
+        if "offline_alert_minutes" in raw:
+            self.config.offline_alert_minutes = max(0, min(60, int(raw["offline_alert_minutes"])))
         if migrated:
             self.save()
 
@@ -439,6 +475,7 @@ class LiteConfigStore:
         if cam is None:
             return None
         removed = self.config.cameras.pop(cam.key)
+        self.config.danger_cameras.discard(cam.key)
         self.save()
         return removed
 
@@ -492,3 +529,31 @@ class LiteConfigStore:
         else:
             self.config.watch_zones.add(key)
         self.save()
+
+    def set_presence_mode(self, mode: str) -> None:
+        clean = mode.strip().lower()
+        if clean in {"away", "home"}:
+            self.config.presence_mode = clean
+            self.save()
+
+    def toggle_danger_camera(self, cam_key: str) -> bool:
+        key = cam_key.strip().lower()
+        if key in self.config.danger_cameras:
+            self.config.danger_cameras.remove(key)
+            enabled = False
+        else:
+            self.config.danger_cameras.add(key)
+            enabled = True
+        self.save()
+        return enabled
+
+    def toggle_danger_zone(self, zone_key: str) -> bool:
+        key = zone_key.strip().lower()
+        if key in self.config.danger_zones:
+            self.config.danger_zones.remove(key)
+            enabled = False
+        else:
+            self.config.danger_zones.add(key)
+            enabled = True
+        self.save()
+        return enabled
