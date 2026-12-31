@@ -49,6 +49,7 @@ from app.media import (
     TapoMediaClient,
     TapoOnvifPtzClient,
     evaluate_pet_only_filter,
+    scan_lan_tapo_cameras,
 )
 from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion_with_ratio
 from app.presence import PetPresenceTracker
@@ -58,6 +59,22 @@ from app.updater import LiteGitHubUpdater
 logger = logging.getLogger(__name__)
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 IPV4_PATTERN = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+PRESET_CAMERA_NAMES: list[tuple[str, str]] = [
+    ("🛏️", "房間"),
+    ("🛋️", "客廳"),
+    ("🍽️", "餐廳"),
+    ("🌿", "陽台"),
+    ("🚪", "玄關"),
+    ("📚", "書房"),
+    ("🐶", "狗窩"),
+    ("🐾", "走道"),
+]
+
+
+def _is_valid_ipv4(ip: str) -> bool:
+    if not IPV4_PATTERN.match(ip):
+        return False
+    return all(0 <= int(part) <= 255 for part in ip.split("."))
 
 
 @dataclass
@@ -136,6 +153,7 @@ class LitePetMonitorBot:
         self._ptz_scan_lock = asyncio.Lock()
         self._last_daily_sent = ""
         self._missing_key_warned = False
+        self._ip_wizard: dict[int, dict[str, Any]] = {}
 
         # 即時監控診斷總計（供 /status 顯示系統是否正常作動與略過原因）
         self._frames_received = 0
@@ -146,6 +164,13 @@ class LitePetMonitorBot:
         self._pet_alerts_sent = 0
         self._skipped_count = 0
         self._last_event_summary = "尚無動態觸發"
+
+    def _default_subnet_prefix(self) -> str:
+        ip = self._active_tapo_ip()
+        parts = ip.split(".")
+        if len(parts) == 4 and all(p.isdigit() for p in parts[:3]):
+            return ".".join(parts[:3]) + "."
+        return "192.168.0."
 
     def _build_camera_runtime(self, entry: CameraEntry) -> _CameraRuntime:
         return _CameraRuntime(
@@ -1315,6 +1340,7 @@ class LitePetMonitorBot:
                 [
                     KeyboardButton("🐾 寵物現況"),
                     KeyboardButton("🔍 掃描找狗狗"),
+                    KeyboardButton("📷 攝影機"),
                 ],
                 [
                     KeyboardButton("📸 即時畫面"),
@@ -1349,7 +1375,7 @@ class LitePetMonitorBot:
             "🐾 <b>Tapo × QNAP TS-131P 寵物監控已就緒</b>\n"
             f"📷 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_str)}）\n"
             f"🎯 目前鎖定辨識：<b>{html.escape(pets_str)}</b>\n\n"
-            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能隨時查在鏡現況、掃描找狗狗、看即時畫面、調設定與更新！"
+            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能隨時查在鏡現況、掃描找狗狗、新增攝影機 IP、看即時畫面、調設定與更新！"
         )
         if update.message:
             await update.message.reply_text(
@@ -1375,10 +1401,30 @@ class LitePetMonitorBot:
         label = update.message.text.strip()
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
 
+        icon_labels = {
+            "🐾 寵物現況",
+            "🔍 掃描找狗狗",
+            "📷 攝影機",
+            "📸 即時畫面",
+            "🎬 錄製短片",
+            "🕹️ 轉動鏡頭",
+            "🐶 今日紀錄",
+            "⚙️ 設定中心",
+            "🔕 靜音 30 分",
+            "🔔 恢復通知",
+            "🩺 系統狀態",
+            "👨‍👩‍👧 家人共用",
+            "🔄 線上更新",
+        }
+        if label in icon_labels:
+            self._ip_wizard.pop(chat_id, None)
+
         if label == "🐾 寵物現況":
             await self._send_live_pet_status(chat_id)
         elif label == "🔍 掃描找狗狗":
             asyncio.create_task(self._run_ptz_find_pets(chat_id))
+        elif label == "📷 攝影機":
+            await self.cmd_cams(update, context)
         elif label == "📸 即時畫面":
             await self._send_snap(chat_id)
         elif label == "🎬 錄製短片":
@@ -1434,6 +1480,8 @@ class LitePetMonitorBot:
             await self.cmd_members(update, context)
         elif label == "🔄 線上更新":
             await self.cmd_update(update, context)
+        elif chat_id in self._ip_wizard:
+            await self._handle_wizard_text(chat_id, label, update.message)
 
     @_authorized_only
     async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1791,27 +1839,376 @@ class LitePetMonitorBot:
         lines.extend(
             [
                 "",
-                "<b>⚡ 免進 NAS 直接管理指令：</b>",
-                "• 新增攝影機：<code>/addcam 房間 192.168.0.XX</code>",
-                "  （若帳密不同：<code>/addcam 房間 192.168.0.XX 帳號 密碼</code>）",
-                "• 更改名稱：<code>/renamecam cam1 客廳</code>",
-                "• 修改 IP：<code>/setip 房間 192.168.0.YY</code>",
-                "• 移除攝影機：<code>/delcam 房間</code>",
+                "👇 直接點下方<b>按鍵</b>即可自動掃描區網 C200、按鍵輸入新 IP、修改 IP、改名或移除（免打指令）！",
             ]
+        )
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton("🔍 自動掃描區網 C200", callback_data="cams:scan_lan"),
+                InlineKeyboardButton("🔢 按鍵加入新 IP", callback_data="cams:add_kp"),
+            ],
+            [
+                InlineKeyboardButton("📡 按鍵修改 IP", callback_data="cams:ip_menu"),
+                InlineKeyboardButton("✏️ 鏡頭改名", callback_data="cams:ren_menu"),
+            ],
+        ]
+        if len(self._cams) > 1:
+            rows.append(
+                [
+                    InlineKeyboardButton("📸 全部拍一張", callback_data="snap"),
+                    InlineKeyboardButton("🗑️ 移除鏡頭", callback_data="cams:del_menu"),
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton("📸 拍一張", callback_data="snap"),
+                    InlineKeyboardButton("🕹️ 轉動鏡頭", callback_data="ptz_menu"),
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton("🔄 重新整理", callback_data="cams:list"),
+                InlineKeyboardButton("⬅️ 返回設定", callback_data="cfg:main"),
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    def _start_ip_keypad(
+        self,
+        chat_id: int,
+        *,
+        mode: str,
+        target_key: str = "",
+        initial_ip: str | None = None,
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        prefix = self._default_subnet_prefix()
+        self._ip_wizard[chat_id] = {
+            "mode": mode,
+            "target_key": target_key,
+            "ip_buf": prefix if initial_ip is None else initial_ip,
+            "stage": "keypad",
+        }
+        return self._render_ip_keypad(chat_id)
+
+    def _render_ip_keypad(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        wiz = self._ip_wizard.get(chat_id)
+        if not wiz:
+            return self._render_cameras()
+        buf = str(wiz.get("ip_buf", ""))
+        mode = wiz.get("mode", "add")
+        if mode == "setip":
+            cam = self._get_cam(wiz.get("target_key")) or self._primary_cam()
+            header = f"📡 <b>按鍵修改【{html.escape(cam.entry.name)}】的 IP</b>\n（原 IP：<code>{html.escape(cam.media.current_ip)}</code>）"
+            ok_label = "✅ 確定修改 IP"
+        else:
+            header = "🔢 <b>按鍵輸入新攝影機 IP</b>\n（已自動預填網段，直接點最後幾碼即可！）"
+            ok_label = "✅ 下一步：選名稱"
+
+        valid_tag = "🟢 格式正確" if _is_valid_ipv4(buf) else "⌨️ 請繼續點數字"
+        text = (
+            f"{header}\n\n"
+            f"目前輸入：<code>{html.escape(buf or '(空白)')}▌</code>　（{valid_tag}）\n"
+            "💡 也可直接打最後一碼送出（例如輸入 <code>36</code>）"
         )
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("📸 全部拍一張", callback_data="snap"),
-                    InlineKeyboardButton("🕹️ 轉動鏡頭", callback_data="ptz_menu"),
+                    InlineKeyboardButton("1", callback_data="kp:d:1"),
+                    InlineKeyboardButton("2", callback_data="kp:d:2"),
+                    InlineKeyboardButton("3", callback_data="kp:d:3"),
                 ],
                 [
-                    InlineKeyboardButton("🔄 重新整理", callback_data="cams:list"),
-                    InlineKeyboardButton("⬅️ 返回設定", callback_data="cfg:main"),
+                    InlineKeyboardButton("4", callback_data="kp:d:4"),
+                    InlineKeyboardButton("5", callback_data="kp:d:5"),
+                    InlineKeyboardButton("6", callback_data="kp:d:6"),
+                ],
+                [
+                    InlineKeyboardButton("7", callback_data="kp:d:7"),
+                    InlineKeyboardButton("8", callback_data="kp:d:8"),
+                    InlineKeyboardButton("9", callback_data="kp:d:9"),
+                ],
+                [
+                    InlineKeyboardButton(".", callback_data="kp:dot"),
+                    InlineKeyboardButton("0", callback_data="kp:d:0"),
+                    InlineKeyboardButton("⌫ 退格", callback_data="kp:bs"),
+                ],
+                [
+                    InlineKeyboardButton("↩️ 重設網段", callback_data="kp:pfx"),
+                    InlineKeyboardButton("🔄 清空全部", callback_data="kp:clr"),
+                ],
+                [
+                    InlineKeyboardButton(ok_label, callback_data="kp:ok"),
+                    InlineKeyboardButton("❌ 取消", callback_data="kp:cancel"),
                 ],
             ]
         )
-        return "\n".join(lines), kb
+        return text, kb
+
+    def _render_name_picker(
+        self,
+        *,
+        mode: str,
+        ip: str = "",
+        target_key: str = "",
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        if mode == "rename":
+            cam = self._get_cam(target_key) or self._primary_cam()
+            text = (
+                f"✏️ <b>選擇【{html.escape(cam.entry.name)}】的新名稱</b>\n"
+                f"📡 IP：<code>{html.escape(cam.media.current_ip)}</code>\n\n"
+                "請直接點下方按鈕，或點「✏️ 自己打名稱」輸入自訂名字："
+            )
+        else:
+            text = (
+                "🏷️ <b>請選擇這台新攝影機的位置名稱</b>\n"
+                f"📡 IP：<code>{html.escape(ip)}</code>\n\n"
+                "請直接點下方按鈕，或點「✏️ 自己打名稱」輸入自訂名字："
+            )
+        rows: list[list[InlineKeyboardButton]] = []
+        buf_row: list[InlineKeyboardButton] = []
+        for idx, (icon, name) in enumerate(PRESET_CAMERA_NAMES):
+            buf_row.append(InlineKeyboardButton(f"{icon} {name}", callback_data=f"camname:{idx}"))
+            if len(buf_row) == 3:
+                rows.append(buf_row)
+                buf_row = []
+        if buf_row:
+            rows.append(buf_row)
+        rows.append(
+            [
+                InlineKeyboardButton("✏️ 自己打名稱", callback_data="camname:custom"),
+                InlineKeyboardButton("❌ 取消", callback_data="kp:cancel"),
+            ]
+        )
+        return text, InlineKeyboardMarkup(rows)
+
+    async def _upsert_and_test_camera(
+        self,
+        *,
+        name: str,
+        ip: str,
+        key: str | None = None,
+        user: str = "",
+        password: str = "",
+    ) -> tuple[CameraEntry, bool, str, bool]:
+        existed = self.store.find_camera(key or name) is not None
+        entry = self.store.upsert_camera(
+            name=name, ip=ip, key=key, user=user, password=password
+        )
+        if entry.key in self._cams:
+            cam = self._cams[entry.key]
+            cam.entry = entry
+            cam.media.camera = entry
+            cam.ptz.camera = entry
+            self._restart_camera_stream(cam)
+        else:
+            cam = self._build_camera_runtime(entry)
+            self._cams[entry.key] = cam
+            self._start_camera_monitor(entry.key)
+
+        ok, err = await cam.media.check_rtsp_port(timeout=3.0)
+        return entry, ok, err, existed
+
+    def _format_camera_saved_result(
+        self,
+        entry: CameraEntry,
+        ok: bool,
+        err: str,
+        *,
+        existed: bool,
+        password_deleted: bool = False,
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        status_note = (
+            "🟢 554 埠連線測試成功，已立即開始 1-FPS 背景純寵物監控！"
+            if ok
+            else f"⚠️ 已儲存並啟動重連，但 554 埠暫時連不上：{err}"
+        )
+        pwd_note = "\n🔒（含獨立密碼的原訊息已自動刪除保護）" if password_deleted else ""
+        action_word = "更新" if existed else "新增"
+        text = (
+            f"✅ 已{action_word}攝影機 <b>【{html.escape(entry.name)}】</b>（<code>{html.escape(entry.key)}</code> / <code>{html.escape(entry.ip)}</code>）\n"
+            f"{html.escape(status_note)}{pwd_note}\n\n"
+            f"📷 目前共有 <b>{len(self._cams)} 台</b>攝影機同時監控中！"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"📸 拍【{entry.name}】畫面測試", callback_data=f"snap_cam:{entry.key}"),
+                    InlineKeyboardButton("📸 全部拍一張", callback_data="snap"),
+                ],
+                [
+                    InlineKeyboardButton("📷 攝影機清單", callback_data="cams:list"),
+                    InlineKeyboardButton("🐾 查寵物現況", callback_data="pet:status_now"),
+                ],
+            ]
+        )
+        return text, kb
+
+    async def _run_lan_scan_ui(
+        self,
+        chat_id: int,
+        edit_msg: Any = None,
+        *,
+        target_key: str = "",
+    ) -> None:
+        if self._app is None:
+            return
+        prefix = self._default_subnet_prefix().rstrip(".")
+        scanning_text = (
+            f"🔍 <b>正在自動掃描區網 <code>{html.escape(prefix)}.1~254</code> 的 Tapo 攝影機...</b>\n"
+            "約需 3 秒，掃描完成後會直接顯示可點選的 IP 按鍵！"
+        )
+        msg_obj = edit_msg
+        if msg_obj is not None:
+            try:
+                await msg_obj.edit_text(scanning_text, parse_mode=ParseMode.HTML)
+            except Exception:
+                msg_obj = await self._app.bot.send_message(
+                    chat_id=chat_id, text=scanning_text, parse_mode=ParseMode.HTML
+                )
+        else:
+            msg_obj = await self._app.bot.send_message(
+                chat_id=chat_id, text=scanning_text, parse_mode=ParseMode.HTML
+            )
+
+        found = await scan_lan_tapo_cameras(
+            prefix,
+            rtsp_port=self.settings.tapo_rtsp_port,
+            onvif_port=self.settings.tapo_onvif_port,
+        )
+        existing_ips = {c.media.current_ip: c.entry.name for c in self._cams.values()}
+
+        rows: list[list[InlineKeyboardButton]] = []
+        if target_key:
+            cam = self._get_cam(target_key) or self._primary_cam()
+            lines = [
+                f"🔍 <b>區網掃描完成（要套用至【{html.escape(cam.entry.name)}】）</b>",
+                f"網段：<code>{html.escape(prefix)}.x</code>，共偵測到 <b>{len(found)}</b> 台攝影機裝置：",
+                "",
+            ]
+            for ip, is_tapo in found:
+                tag = "Tapo C200" if is_tapo else "RTSP"
+                used_by = existing_ips.get(ip)
+                note = f"（目前為 {used_by}）" if used_by else "（✨ 新裝置）"
+                lines.append(f"• <code>{ip}</code> — {tag} {note}")
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"📡 套用 {ip}（{tag}）",
+                            callback_data=f"scan_set:{cam.entry.key}:{ip}",
+                        )
+                    ]
+                )
+            if not found:
+                lines.append("⚠️ 未掃描到開放 554 埠的攝影機，請確認新 C200 已在 Tapo App 建立「攝影機帳號」並連上同一個 Wi-Fi。")
+            rows.append(
+                [
+                    InlineKeyboardButton("🔢 改用按鍵輸入 IP", callback_data=f"cams:ip_kp:{cam.entry.key}"),
+                    InlineKeyboardButton("🔄 重新掃描", callback_data=f"cams:scan_for:{cam.entry.key}"),
+                ]
+            )
+        else:
+            new_devices = [(ip, is_tapo) for ip, is_tapo in found if ip not in existing_ips]
+            lines = [
+                f"🔍 <b>區網掃描完成（<code>{html.escape(prefix)}.x</code>）</b>",
+                f"共偵測到 <b>{len(found)}</b> 台攝影機（其中 <b>{len(new_devices)}</b> 台為新鏡頭）：",
+                "",
+            ]
+            for ip, is_tapo in found:
+                tag = "Tapo C200" if is_tapo else "RTSP"
+                if ip in existing_ips:
+                    lines.append(f"• <code>{ip}</code> — {tag}（✅ 已加入：{html.escape(existing_ips[ip])}）")
+                else:
+                    lines.append(f"• <code>{ip}</code> — {tag}（✨ <b>可一鍵加入</b>）")
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                f"➕ 一鍵加入 {ip}（{tag}）",
+                                callback_data=f"scan_add:{ip}",
+                            )
+                        ]
+                    )
+            if not new_devices:
+                lines.append("")
+                lines.append("💡 若剛插電或還沒看到新鏡頭，可點「🔢 改用按鍵輸入 IP」直接按數字加入，或先在 Tapo App 設定好「攝影機帳號」後再重新掃描。")
+            rows.append(
+                [
+                    InlineKeyboardButton("🔢 改用按鍵輸入 IP", callback_data="cams:add_kp"),
+                    InlineKeyboardButton("🔄 重新掃描", callback_data="cams:scan_lan"),
+                ]
+            )
+        rows.append([InlineKeyboardButton("⬅️ 返回攝影機清單", callback_data="cams:list")])
+        kb = InlineKeyboardMarkup(rows)
+        try:
+            await msg_obj.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=kb)
+        except Exception:
+            await self._app.bot.send_message(
+                chat_id=chat_id, text="\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=kb
+            )
+
+    async def _handle_wizard_text(self, chat_id: int, raw_text: str, message: Any) -> None:
+        wiz = self._ip_wizard.get(chat_id)
+        if not wiz:
+            return
+        stage = wiz.get("stage", "")
+        mode = wiz.get("mode", "add")
+
+        if stage == "keypad":
+            candidate = raw_text.strip()
+            # 允許使用者直接只打最後一碼（例如「36」自動補成 192.168.0.36）
+            if candidate.isdigit() and 1 <= int(candidate) <= 254:
+                candidate = f"{self._default_subnet_prefix()}{int(candidate)}"
+            if not _is_valid_ipv4(candidate):
+                await message.reply_text(
+                    "❌ IP 格式不正確，請直接按上方數字鍵盤，或輸入完整 IP（例如 <code>192.168.0.36</code>）或最後一碼（例如 <code>36</code>）。",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            wiz["ip_buf"] = candidate
+            if mode == "setip":
+                target_key = wiz.get("target_key", "")
+                cam = self._get_cam(target_key) or self._primary_cam()
+                self._ip_wizard.pop(chat_id, None)
+                entry, ok, err, _ = await self._upsert_and_test_camera(
+                    name=cam.entry.name, ip=candidate, key=cam.entry.key
+                )
+                text, kb = self._format_camera_saved_result(entry, ok, err, existed=True)
+                await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return
+
+            wiz["stage"] = "name"
+            text, kb = self._render_name_picker(mode="add", ip=candidate)
+            await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
+
+        if stage in {"name", "custom_name"}:
+            clean_name = raw_text.strip()[:20]
+            if not clean_name:
+                await message.reply_text("❌ 名稱不可空白，請重新輸入或點上方按鈕。")
+                return
+            self._ip_wizard.pop(chat_id, None)
+            if mode == "rename":
+                target_key = wiz.get("target_key", "")
+                entry = self.store.rename_camera(target_key, clean_name)
+                if entry is None:
+                    await message.reply_text("❌ 找不到該台攝影機，請重新操作。")
+                    return
+                if entry.key in self._cams:
+                    self._cams[entry.key].entry = entry
+                    self._cams[entry.key].media.camera = entry
+                    self._cams[entry.key].ptz.camera = entry
+                t, kb = self._render_cameras()
+                await message.reply_text(
+                    f"✅ 已改名為 <b>【{html.escape(entry.name)}】</b>！\n\n{t}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                return
+
+            ip = str(wiz.get("ip_buf", "")).strip()
+            entry, ok, err, existed = await self._upsert_and_test_camera(name=clean_name, ip=ip)
+            text, kb = self._format_camera_saved_result(entry, ok, err, existed=existed)
+            await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     @_authorized_only
     async def cmd_cams(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1826,13 +2223,8 @@ class LitePetMonitorBot:
             return
         chat = update.effective_chat
         if len(context.args) < 2:
-            await update.message.reply_text(
-                "📷 <b>新增或更新 Tapo 攝影機</b>\n"
-                "• 共用帳密：<code>/addcam 房間 192.168.0.36</code>\n"
-                "• 獨立帳密：<code>/addcam 房間 192.168.0.36 帳號 密碼</code>\n"
-                "（新增後會立即啟動背景純寵物監控並永久保存於 NAS）",
-                parse_mode=ParseMode.HTML,
-            )
+            text, kb = self._start_ip_keypad(chat.id, mode="add")
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
 
         name = context.args[0].strip()
@@ -1845,40 +2237,20 @@ class LitePetMonitorBot:
             except Exception:
                 pass
 
-        if not IPV4_PATTERN.match(ip):
+        if not _is_valid_ipv4(ip):
             await chat.send_message(
                 "❌ IP 格式不正確，範例：<code>/addcam 房間 192.168.0.36</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-        existed = self.store.find_camera(name) is not None
-        entry = self.store.upsert_camera(name=name, ip=ip, user=user, password=password)
-        if entry.key in self._cams:
-            cam = self._cams[entry.key]
-            cam.entry = entry
-            cam.media.camera = entry
-            cam.ptz.camera = entry
-            self._restart_camera_stream(cam)
-        else:
-            cam = self._build_camera_runtime(entry)
-            self._cams[entry.key] = cam
-            self._start_camera_monitor(entry.key)
-
-        ok, err = await cam.media.check_rtsp_port(timeout=3.0)
-        status_note = (
-            "🟢 554 埠連線測試成功，已立即開始 1-FPS 背景純寵物監控！"
-            if ok
-            else f"⚠️ 已儲存並啟動重連，但 554 埠暫時連不上：{err}"
+        entry, ok, err, existed = await self._upsert_and_test_camera(
+            name=name, ip=ip, user=user, password=password
         )
-        pwd_note = "\n🔒（含獨立密碼的原訊息已自動刪除保護）" if password else ""
-        action_word = "更新" if existed else "新增"
-        await chat.send_message(
-            f"✅ 已{action_word}攝影機 <b>【{html.escape(entry.name)}】</b>（<code>{html.escape(entry.key)}</code> / <code>{html.escape(entry.ip)}</code>）\n"
-            f"{html.escape(status_note)}{pwd_note}\n\n"
-            f"📷 目前共有 <b>{len(self._cams)} 台</b>攝影機同時監控中，輸入 /snap 可立即一次看全部畫面！",
-            parse_mode=ParseMode.HTML,
+        text, kb = self._format_camera_saved_result(
+            entry, ok, err, existed=existed, password_deleted=bool(password)
         )
+        await chat.send_message(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     @_authorized_only
     async def cmd_renamecam(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1938,19 +2310,30 @@ class LitePetMonitorBot:
 
     @_authorized_only
     async def cmd_setip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message:
+        if not update.message or not update.effective_chat:
             return
         if not context.args:
-            cam_lines = "\n".join(
-                f"• <b>{html.escape(c.entry.name)}</b>（<code>{html.escape(k)}</code>）：<code>{html.escape(c.media.current_ip)}</code>"
+            if len(self._cams) == 1:
+                cam = self._primary_cam()
+                text, kb = self._start_ip_keypad(
+                    update.effective_chat.id, mode="setip", target_key=cam.entry.key
+                )
+                await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        f"📡 修改【{c.entry.name}】（{c.media.current_ip}）",
+                        callback_data=f"cams:ip_kp:{k}",
+                    )
+                ]
                 for k, c in self._cams.items()
-            )
+            ]
+            rows.append([InlineKeyboardButton("⬅️ 返回攝影機清單", callback_data="cams:list")])
             await update.message.reply_text(
-                f"📡 <b>目前攝影機位址：</b>\n{cam_lines}\n\n"
-                "用法：\n"
-                "• 改主鏡頭：<code>/setip 192.168.0.35</code>\n"
-                "• 改指定鏡頭：<code>/setip 房間 192.168.0.36</code>",
+                "📡 <b>請點選要修改 IP 的攝影機：</b>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
             )
             return
 
@@ -1967,24 +2350,18 @@ class LitePetMonitorBot:
                 )
                 return
 
-        if not IPV4_PATTERN.match(new_ip):
+        if not _is_valid_ipv4(new_ip):
             await update.message.reply_text(
                 "❌ IP 格式不正確，範例：<code>/setip 192.168.0.35</code> 或 <code>/setip 房間 192.168.0.36</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-        entry = self.store.upsert_camera(name=cam.entry.name, ip=new_ip, key=cam.entry.key)
-        cam.entry = entry
-        cam.media.camera = entry
-        cam.ptz.camera = entry
-        self._restart_camera_stream(cam)
-        ok, err = await cam.media.check_rtsp_port(timeout=3.0)
-        status_note = "🟢 554 埠連線測試成功，已立即切換！" if ok else f"⚠️ 已儲存但 554 埠暫時連不上：{err}"
-        await update.message.reply_text(
-            f"✅ <b>【{html.escape(cam.entry.name)}】</b> IP 已更新為 <code>{html.escape(new_ip)}</code>\n{html.escape(status_note)}",
-            parse_mode=ParseMode.HTML,
+        entry, ok, err, _ = await self._upsert_and_test_camera(
+            name=cam.entry.name, ip=new_ip, key=cam.entry.key
         )
+        text, kb = self._format_camera_saved_result(entry, ok, err, existed=True)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     @_authorized_only
     async def cmd_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2249,12 +2626,276 @@ class LitePetMonitorBot:
             await q.answer(f"正在查看 {names_lbl} 即時狀態...")
             asyncio.create_task(self._send_live_pet_status(cid))
         elif data == "cams:list":
+            self._ip_wizard.pop(cid, None)
             await q.answer("已重新整理攝影機清單")
             t, kb = self._render_cameras()
             try:
                 await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
             except Exception:
                 await self._app.bot.send_message(chat_id=cid, text=t, parse_mode=ParseMode.HTML, reply_markup=kb)  # type: ignore[union-attr]
+        elif data == "cams:scan_lan":
+            await q.answer("正在掃描區網攝影機...")
+            asyncio.create_task(self._run_lan_scan_ui(cid, edit_msg=q.message))
+        elif data.startswith("cams:scan_for:"):
+            cam_key = data.split(":", 2)[2]
+            await q.answer("正在掃描區網攝影機...")
+            asyncio.create_task(self._run_lan_scan_ui(cid, edit_msg=q.message, target_key=cam_key))
+        elif data == "cams:add_kp":
+            await q.answer()
+            t, kb = self._start_ip_keypad(cid, mode="add")
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cams:ip_menu":
+            await q.answer()
+            rows = []
+            for k, c in self._cams.items():
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🔢 按鍵改【{c.entry.name}】({c.media.current_ip})",
+                            callback_data=f"cams:ip_kp:{k}",
+                        ),
+                        InlineKeyboardButton("🔍 掃描", callback_data=f"cams:scan_for:{k}"),
+                    ]
+                )
+            rows.append([InlineKeyboardButton("⬅️ 返回攝影機清單", callback_data="cams:list")])
+            await q.edit_message_text(
+                "📡 <b>選擇要修改 IP 的攝影機</b>\n（可點左邊按鍵輸入新 IP，或點右邊自動掃描區網套用）",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+        elif data.startswith("cams:ip_kp:"):
+            cam_key = data.split(":", 2)[2]
+            await q.answer()
+            t, kb = self._start_ip_keypad(cid, mode="setip", target_key=cam_key)
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cams:ren_menu":
+            await q.answer()
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        f"✏️ 改名【{c.entry.name}】（{c.media.current_ip}）",
+                        callback_data=f"cams:ren_pick:{k}",
+                    )
+                ]
+                for k, c in self._cams.items()
+            ]
+            rows.append([InlineKeyboardButton("⬅️ 返回攝影機清單", callback_data="cams:list")])
+            await q.edit_message_text(
+                "✏️ <b>請點選要更改名稱的攝影機：</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+        elif data.startswith("cams:ren_pick:"):
+            cam_key = data.split(":", 2)[2]
+            await q.answer()
+            self._ip_wizard[cid] = {
+                "mode": "rename",
+                "target_key": cam_key,
+                "ip_buf": "",
+                "stage": "name",
+            }
+            t, kb = self._render_name_picker(mode="rename", target_key=cam_key)
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cams:del_menu":
+            if len(self._cams) <= 1:
+                await q.answer("至少需保留 1 台攝影機", show_alert=True)
+                return
+            await q.answer()
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        f"🗑️ 移除【{c.entry.name}】（{c.media.current_ip}）",
+                        callback_data=f"cams:del_ask:{k}",
+                    )
+                ]
+                for k, c in self._cams.items()
+            ]
+            rows.append([InlineKeyboardButton("⬅️ 返回攝影機清單", callback_data="cams:list")])
+            await q.edit_message_text(
+                "🗑️ <b>請點選要移除的攝影機：</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+        elif data.startswith("cams:del_ask:"):
+            cam_key = data.split(":", 2)[2]
+            cam = self._get_cam(cam_key)
+            await q.answer()
+            if cam is None or len(self._cams) <= 1:
+                t, kb = self._render_cameras()
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ 確定移除", callback_data=f"cams:del_yes:{cam.entry.key}"),
+                        InlineKeyboardButton("❌ 取消", callback_data="cams:list"),
+                    ]
+                ]
+            )
+            await q.edit_message_text(
+                f"⚠️ 確定要停止監控並移除 <b>【{html.escape(cam.entry.name)}】</b>（<code>{html.escape(cam.media.current_ip)}</code>）嗎？",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        elif data.startswith("cams:del_yes:"):
+            cam_key = data.split(":", 2)[2]
+            removed = self.store.remove_camera(cam_key)
+            if removed is None:
+                await q.answer("無法移除（至少保留 1 台）", show_alert=True)
+            else:
+                self._stop_camera_monitor(removed.key)
+                self._cams.pop(removed.key, None)
+                await q.answer(f"已移除【{removed.name}】")
+            t, kb = self._render_cameras()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("scan_add:"):
+            ip = data.split(":", 1)[1].strip()
+            await q.answer(f"已選擇 {ip}")
+            self._ip_wizard[cid] = {
+                "mode": "add",
+                "target_key": "",
+                "ip_buf": ip,
+                "stage": "name",
+            }
+            t, kb = self._render_name_picker(mode="add", ip=ip)
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("scan_set:"):
+            _, cam_key, ip = data.split(":", 2)
+            cam = self._get_cam(cam_key) or self._primary_cam()
+            await q.answer(f"正在套用 {ip} 並測試連線...")
+            self._ip_wizard.pop(cid, None)
+            entry, ok, err, _ = await self._upsert_and_test_camera(
+                name=cam.entry.name, ip=ip, key=cam.entry.key
+            )
+            t, kb = self._format_camera_saved_result(entry, ok, err, existed=True)
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("kp:"):
+            wiz = self._ip_wizard.get(cid)
+            if data == "kp:cancel":
+                self._ip_wizard.pop(cid, None)
+                await q.answer("已取消")
+                t, kb = self._render_cameras()
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            elif wiz is None:
+                await q.answer("操作已逾時，請重新開啟", show_alert=True)
+                t, kb = self._render_cameras()
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            elif data.startswith("kp:d:"):
+                digit = data.split(":", 2)[2]
+                buf = str(wiz.get("ip_buf", ""))
+                last_seg = buf.rsplit(".", 1)[-1]
+                if len(buf) >= 15 or len(last_seg) >= 3:
+                    await q.answer("已達此段位數上限，請按「.」或「確定」")
+                else:
+                    wiz["ip_buf"] = buf + digit
+                    await q.answer()
+                    t, kb = self._render_ip_keypad(cid)
+                    try:
+                        await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                    except Exception:
+                        pass
+            elif data == "kp:dot":
+                buf = str(wiz.get("ip_buf", ""))
+                if not buf or buf.endswith(".") or buf.count(".") >= 3:
+                    await q.answer("目前不能輸入小數點")
+                else:
+                    wiz["ip_buf"] = buf + "."
+                    await q.answer()
+                    t, kb = self._render_ip_keypad(cid)
+                    try:
+                        await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                    except Exception:
+                        pass
+            elif data == "kp:bs":
+                buf = str(wiz.get("ip_buf", ""))
+                if buf:
+                    wiz["ip_buf"] = buf[:-1]
+                await q.answer()
+                t, kb = self._render_ip_keypad(cid)
+                try:
+                    await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except Exception:
+                    pass
+            elif data == "kp:clr":
+                wiz["ip_buf"] = ""
+                await q.answer("已清空")
+                t, kb = self._render_ip_keypad(cid)
+                try:
+                    await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except Exception:
+                    pass
+            elif data == "kp:pfx":
+                wiz["ip_buf"] = self._default_subnet_prefix()
+                await q.answer("已重設網段")
+                t, kb = self._render_ip_keypad(cid)
+                try:
+                    await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except Exception:
+                    pass
+            elif data == "kp:ok":
+                ip = str(wiz.get("ip_buf", "")).strip()
+                if not _is_valid_ipv4(ip):
+                    await q.answer("IP 格式尚未完整（需 4 組 0~255 數字）", show_alert=True)
+                    return
+                if wiz.get("mode") == "setip":
+                    cam = self._get_cam(wiz.get("target_key")) or self._primary_cam()
+                    self._ip_wizard.pop(cid, None)
+                    await q.answer(f"正在更新為 {ip}...")
+                    entry, ok, err, _ = await self._upsert_and_test_camera(
+                        name=cam.entry.name, ip=ip, key=cam.entry.key
+                    )
+                    t, kb = self._format_camera_saved_result(entry, ok, err, existed=True)
+                    await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                else:
+                    wiz["stage"] = "name"
+                    await q.answer(f"IP 已選：{ip}")
+                    t, kb = self._render_name_picker(mode="add", ip=ip)
+                    await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("camname:"):
+            wiz = self._ip_wizard.get(cid)
+            if wiz is None:
+                await q.answer("操作已逾時，請重新開啟", show_alert=True)
+                t, kb = self._render_cameras()
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return
+            choice = data.split(":", 1)[1]
+            if choice == "custom":
+                wiz["stage"] = "custom_name"
+                await q.answer("請在聊天室輸入名稱")
+                kb = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ 取消", callback_data="kp:cancel")]]
+                )
+                await q.edit_message_text(
+                    "✏️ <b>請直接在下方聊天室輸入這台攝影機的名稱並送出</b>（例如：<code>主臥室</code>、<code>二樓陽台</code>）：",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                return
+            try:
+                chosen_name = PRESET_CAMERA_NAMES[int(choice)][1]
+            except Exception:
+                await q.answer("選項無效", show_alert=True)
+                return
+            mode = wiz.get("mode", "add")
+            self._ip_wizard.pop(cid, None)
+            if mode == "rename":
+                entry = self.store.rename_camera(str(wiz.get("target_key", "")), chosen_name)
+                if entry is None:
+                    await q.answer("改名失敗", show_alert=True)
+                    return
+                if entry.key in self._cams:
+                    self._cams[entry.key].entry = entry
+                    self._cams[entry.key].media.camera = entry
+                    self._cams[entry.key].ptz.camera = entry
+                await q.answer(f"已改名為【{entry.name}】")
+                t, kb = self._render_cameras()
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            else:
+                ip = str(wiz.get("ip_buf", "")).strip()
+                await q.answer(f"正在加入【{chosen_name}】({ip})...")
+                entry, ok, err, existed = await self._upsert_and_test_camera(name=chosen_name, ip=ip)
+                t, kb = self._format_camera_saved_result(entry, ok, err, existed=existed)
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "ptz_menu":
             await q.answer()
             cam = self._primary_cam()

@@ -736,3 +736,48 @@ class LiteGeminiAnalyzer:
             has_person=has_person,
             pet_is_moving=pet_is_moving,
         )
+
+
+async def scan_lan_tapo_cameras(
+    subnet_prefix: str,
+    *,
+    rtsp_port: int = 554,
+    onvif_port: int = 2020,
+    timeout: float = 0.65,
+    concurrency: int = 64,
+) -> list[tuple[str, bool]]:
+    """極輕量非同步掃描區網 /24 內開放 RTSP(554) 的攝影機，並檢查 ONVIF(2020) 標註 Tapo 機型。
+
+    回傳 [(ip, is_tapo_onvif), ...]，Tapo ONVIF 裝置排前面並依 IP 順序排列。
+    """
+    prefix = subnet_prefix.strip().rstrip(".")
+    parts = prefix.split(".")
+    if len(parts) != 3 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        return []
+
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def _probe_port(ip: str, port: int) -> bool:
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    async def _check_host(last_octet: int) -> tuple[str, bool] | None:
+        ip = f"{prefix}.{last_octet}"
+        async with sem:
+            if not await _probe_port(ip, rtsp_port):
+                return None
+            has_onvif = await _probe_port(ip, onvif_port)
+            return (ip, has_onvif)
+
+    results = await asyncio.gather(*(_check_host(i) for i in range(1, 255)))
+    found = [r for r in results if r is not None]
+    found.sort(key=lambda item: (not item[1], int(item[0].rsplit(".", 1)[1])))
+    return found
