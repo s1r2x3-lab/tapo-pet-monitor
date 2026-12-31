@@ -574,6 +574,11 @@ class TapoOnvifPtzClient:
 
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+SELECTABLE_GEMINI_MODELS: tuple[tuple[str, str], ...] = (
+    ("gemini-3.5-flash-lite", "⚡ 極速省額度（3.5 Flash-Lite）"),
+    ("gemini-3.8-flash", "🎯 精準細膩判讀（3.8 Flash）"),
+    ("gemini-4-hydrogen", "🚀 最新多模態（4 Hydrogen）"),
+)
 LEGACY_DEPRECATED_MODELS = {
     "gemini-2.5-flash",
     "gemini-2.5-pro",
@@ -585,6 +590,7 @@ LEGACY_DEPRECATED_MODELS = {
 FALLBACK_GEMINI_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-4-hydrogen",
     "gemini-flash-latest",
     "gemini-flash-lite-latest",
     "gemini-2.5-flash-lite",
@@ -612,11 +618,59 @@ class LiteGeminiAnalyzer:
                 candidates.append(m)
         return candidates
 
+    @staticmethod
+    def build_content_parts(
+        *,
+        prompt: str,
+        frame_list: list[bytes],
+        pet_ref_images: dict[str, bytes] | None = None,
+    ) -> list[dict[str, Any]]:
+        """組裝 Gemini 多模態輸入；若有狗狗參考照，明確區隔「標準參考照」與「即時監視器畫面」避免誤報。"""
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        if pet_ref_images:
+            parts.append(
+                {
+                    "text": (
+                        "\n【以下是目標寵物的「標準參考照」（僅供外觀、臉部與毛色比對，絕非目前監視器畫面！）】\n"
+                        "請務必注意：若下方「即時監視器畫面」中沒有看到狗狗，即使上方有參考照，has_pet 也必須為 false！"
+                    )
+                }
+            )
+            for pet_name, ref_bytes in pet_ref_images.items():
+                parts.append({"text": f"參考照 — 這是「{pet_name}」："})
+                parts.append(
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": base64.b64encode(ref_bytes).decode("ascii"),
+                        }
+                    }
+                )
+            parts.append(
+                {
+                    "text": (
+                        "\n【以下才是現在的監視器即時畫面】\n"
+                        "請只針對以下即時畫面判斷是否出現上述寵物、牠們的名字與目前行為："
+                    )
+                }
+            )
+        for img_bytes in frame_list:
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": base64.b64encode(img_bytes).decode("ascii"),
+                    }
+                }
+            )
+        return parts
+
     async def analyze(
         self,
         images: bytes | list[bytes],
         zone_hint: str = "",
         pet_profiles: dict[str, str] | None = None,
+        pet_ref_images: dict[str, bytes] | None = None,
     ) -> VisionAnalysis | None:
         if not self.enabled:
             self.last_error = "尚未設定 Gemini API Key"
@@ -631,7 +685,7 @@ class LiteGeminiAnalyzer:
         prompt = PET_VISION_PROMPT
         if len(frame_list) > 1:
             prompt += (
-                f"\n\n【多幀時間序列】以下附上連續 {len(frame_list)} 張畫面（由早到晚間隔約 1.5 秒），"
+                f"\n\n【多幀時間序列】以下附上連續 {len(frame_list)} 張即時畫面（由早到晚間隔約 1.5 秒），"
                 "請對比前後張變化來區分「只是短暫路過」與「持續進行中的行為（進食/喝水/如廁/睡覺/焦慮踱步/拆家）」。"
             )
         if pet_profiles:
@@ -641,23 +695,18 @@ class LiteGeminiAnalyzer:
             prompt += (
                 "\n\n【鎖定辨識目標（僅針對以下寵物辨識並回報名稱）】\n"
                 f"{target_lines}\n"
-                "請根據毛色與外觀精準辨識是哪一隻（或兩隻都在畫面中），"
+                "請根據毛色、臉型與參考照精準辨識是哪一隻（或兩隻都在畫面中），"
                 "matched_pets 與 pet_type 必須直接使用上述清單中的名稱（不要用「白狗／黃狗」代稱），"
                 "summary 描述中也請直接稱呼牠們的名字；若兩隻都出現，請同時列出並分別描述牠們的動作。"
             )
         if zone_hint:
             prompt += f"\n補充線索：偵測到變動的區域為「{zone_hint}」。"
 
-        parts: list[dict[str, Any]] = [{"text": prompt}]
-        for img_bytes in frame_list:
-            parts.append(
-                {
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": base64.b64encode(img_bytes).decode("ascii"),
-                    }
-                }
-            )
+        parts = self.build_content_parts(
+            prompt=prompt,
+            frame_list=frame_list,
+            pet_ref_images=pet_ref_images,
+        )
 
         # Gemini 3.6+ 棄用 temperature 等舊參數，保留 responseMimeType 即可相容全系列模型
         payload = {

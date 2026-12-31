@@ -182,6 +182,7 @@ class LiteRuntimeConfig:
     auto_record_clip: bool = True
     clip_duration_seconds: int = 12
     gemini_api_key: str = ""
+    gemini_model: str = ""
     gemini_filter_pets_only: bool = True
     ignore_when_person_present: bool = True
     burst_analysis_enabled: bool = True
@@ -190,6 +191,7 @@ class LiteRuntimeConfig:
     checkin_send_periodic_photo: bool = False
     daily_report_time: str = "21:00"
     pet_profiles: dict[str, str] = field(default_factory=dict)
+    pet_ref_photos: dict[str, str] = field(default_factory=dict)
     zones: dict[str, ZoneRect] = field(default_factory=dict)
     watch_zones: set[str] = field(default_factory=set)  # 空集合代表全畫面偵測
 
@@ -203,6 +205,7 @@ class LiteRuntimeConfig:
             "auto_record_clip": self.auto_record_clip,
             "clip_duration_seconds": self.clip_duration_seconds,
             "gemini_api_key": self.gemini_api_key,
+            "gemini_model": self.gemini_model,
             "gemini_filter_pets_only": self.gemini_filter_pets_only,
             "ignore_when_person_present": self.ignore_when_person_present,
             "burst_analysis_enabled": self.burst_analysis_enabled,
@@ -211,6 +214,7 @@ class LiteRuntimeConfig:
             "checkin_send_periodic_photo": self.checkin_send_periodic_photo,
             "daily_report_time": self.daily_report_time,
             "pet_profiles": dict(self.pet_profiles),
+            "pet_ref_photos": dict(self.pet_ref_photos),
             "zones": {k: v.to_dict() for k, v in self.zones.items()},
             "watch_zones": sorted(self.watch_zones),
         }
@@ -248,6 +252,7 @@ class LiteConfigStore:
             auto_record_clip=_parse_bool(os.getenv("AUTO_RECORD_CLIP", "true"), True),
             clip_duration_seconds=int(os.getenv("CLIP_DURATION_SECONDS", "12")),
             gemini_api_key=base.gemini_api_key,
+            gemini_model=base.gemini_model,
             gemini_filter_pets_only=_parse_bool(
                 os.getenv("GEMINI_FILTER_PETS_ONLY", "true"), True
             ),
@@ -261,6 +266,7 @@ class LiteConfigStore:
             ),
             daily_report_time=os.getenv("DAILY_REPORT_TIME", "21:00").strip(),
             pet_profiles=dict(DEFAULT_PET_PROFILES),
+            pet_ref_photos={},
             zones={
                 "left_area": ZoneRect("left_area", "畫面左側", 0.0, 0.0, 0.5, 1.0),
                 "right_area": ZoneRect("right_area", "畫面右側", 0.5, 0.0, 1.0, 1.0),
@@ -305,6 +311,8 @@ class LiteConfigStore:
             self.config.clip_duration_seconds = max(5, min(30, int(raw["clip_duration_seconds"])))
         if "gemini_api_key" in raw:
             self.config.gemini_api_key = str(raw["gemini_api_key"]).strip()
+        if "gemini_model" in raw and str(raw["gemini_model"]).strip():
+            self.config.gemini_model = str(raw["gemini_model"]).strip()
         if "gemini_filter_pets_only" in raw:
             self.config.gemini_filter_pets_only = bool(raw["gemini_filter_pets_only"])
         if "ignore_when_person_present" in raw:
@@ -332,6 +340,14 @@ class LiteConfigStore:
                 loaded_pets[key] = val
             if loaded_pets:
                 self.config.pet_profiles = loaded_pets
+        if "pet_ref_photos" in raw and isinstance(raw["pet_ref_photos"], dict):
+            loaded_refs: dict[str, str] = {}
+            for k, v in raw["pet_ref_photos"].items():
+                key = LEGACY_PET_NAME_MAP.get(str(k).strip(), str(k).strip())
+                val = str(v).strip()
+                if key and val:
+                    loaded_refs[key] = val
+            self.config.pet_ref_photos = loaded_refs
         if "zones" in raw and isinstance(raw["zones"], dict):
             loaded_zones = {}
             for k, v in raw["zones"].items():
@@ -447,6 +463,26 @@ class LiteConfigStore:
     def set_pet_profiles(self, profiles: dict[str, str]) -> None:
         self.config.pet_profiles = dict(profiles)
         self.save()
+
+    def set_gemini_model(self, model: str) -> None:
+        self.config.gemini_model = model.strip()
+        self.save()
+
+    def set_pet_ref_photo(self, pet_name: str, filename: str) -> None:
+        self.config.pet_ref_photos[pet_name.strip()] = filename.strip()
+        self.save()
+
+    def clear_pet_ref_photos(self, pet_name: str | None = None) -> list[str]:
+        removed: list[str] = []
+        if pet_name is None:
+            removed = list(self.config.pet_ref_photos.values())
+            self.config.pet_ref_photos.clear()
+        else:
+            fn = self.config.pet_ref_photos.pop(pet_name.strip(), None)
+            if fn:
+                removed.append(fn)
+        self.save()
+        return removed
 
     def toggle_watch_zone(self, key: str) -> None:
         if key == "_all_":

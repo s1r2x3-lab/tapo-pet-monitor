@@ -432,6 +432,101 @@ class TestNasLite(unittest.TestCase):
             self.assertEqual(len(reloaded.config.cameras), 1)
             self.assertIsNone(reloaded.remove_camera("cam1"))
 
+    def test_gemini_model_and_pet_ref_photos_support(self) -> None:
+        import base64
+        from app.media import SELECTABLE_GEMINI_MODELS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = BaseSettings(
+                tapo_ip="192.168.0.35",
+                tapo_user="cam",
+                tapo_password="pw",
+                telegram_bot_token="tok",
+                telegram_chat_id=1001,
+                allowed_chat_ids={1001},
+                data_dir=tmp,
+                clips_dir=tmp,
+            )
+            store = LiteConfigStore(base)
+            self.assertEqual(store.config.gemini_model, base.gemini_model)
+            self.assertEqual(store.config.pet_ref_photos, {})
+
+            # 切換模型與儲存參考照並重載驗證持久化
+            store.set_gemini_model("gemini-3.8-flash")
+            store.set_pet_ref_photo("Natasha", "ref_natasha.jpg")
+            store.set_pet_ref_photo("Wanda", "ref_wanda.jpg")
+
+            reloaded = LiteConfigStore(base)
+            self.assertEqual(reloaded.config.gemini_model, "gemini-3.8-flash")
+            self.assertEqual(
+                reloaded.config.pet_ref_photos,
+                {"Natasha": "ref_natasha.jpg", "Wanda": "ref_wanda.jpg"},
+            )
+
+            # 單筆與全部清除參考照
+            removed_one = reloaded.clear_pet_ref_photos("Natasha")
+            self.assertEqual(removed_one, ["ref_natasha.jpg"])
+            self.assertEqual(reloaded.config.pet_ref_photos, {"Wanda": "ref_wanda.jpg"})
+
+            removed_all = reloaded.clear_pet_ref_photos()
+            self.assertEqual(removed_all, ["ref_wanda.jpg"])
+            self.assertEqual(reloaded.config.pet_ref_photos, {})
+            self.assertEqual(LiteConfigStore(base).config.pet_ref_photos, {})
+
+        # 可選模型清單與自動備援順序驗證
+        model_ids = [m_id for m_id, _ in SELECTABLE_GEMINI_MODELS]
+        self.assertEqual(
+            model_ids,
+            ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"],
+        )
+        analyzer = LiteGeminiAnalyzer("dummy-key", "gemini-4-hydrogen")
+        candidates = analyzer._candidate_models()
+        self.assertEqual(candidates[0], "gemini-4-hydrogen")
+        self.assertIn("gemini-3.8-flash", candidates)
+        self.assertIn("gemini-3.5-flash-lite", candidates)
+
+        # build_content_parts：無參考照時只包含提示詞與即時畫面
+        live_frame = b"\xff\xd8LIVE_FRAME"
+        parts_no_ref = LiteGeminiAnalyzer.build_content_parts(
+            prompt="BASE_PROMPT",
+            frame_list=[live_frame],
+        )
+        self.assertEqual(len(parts_no_ref), 2)
+        self.assertEqual(parts_no_ref[0]["text"], "BASE_PROMPT")
+        self.assertEqual(
+            base64.b64decode(parts_no_ref[1]["inline_data"]["data"]),
+            live_frame,
+        )
+
+        # build_content_parts：有參考照時明確區隔「標準參考照」與「即時監視器畫面」
+        natasha_ref = b"\xff\xd8NATASHA_REF"
+        wanda_ref = b"\xff\xd8WANDA_REF"
+        parts_with_ref = LiteGeminiAnalyzer.build_content_parts(
+            prompt="BASE_PROMPT",
+            frame_list=[live_frame],
+            pet_ref_images={"Natasha": natasha_ref, "Wanda": wanda_ref},
+        )
+        texts = [p["text"] for p in parts_with_ref if "text" in p]
+        joined_text = "\n".join(texts)
+        self.assertIn("標準參考照", joined_text)
+        self.assertIn("has_pet 也必須為 false", joined_text)
+        self.assertIn("這是「Natasha」", joined_text)
+        self.assertIn("這是「Wanda」", joined_text)
+        self.assertIn("以下才是現在的監視器即時畫面", joined_text)
+
+        # 驗證圖片順序：Natasha 參考照 -> Wanda 參考照 -> 即時監視器畫面（在最後）
+        decoded_images = [
+            base64.b64decode(p["inline_data"]["data"])
+            for p in parts_with_ref
+            if "inline_data" in p
+        ]
+        self.assertEqual(decoded_images, [natasha_ref, wanda_ref, live_frame])
+        self.assertEqual(
+            base64.b64decode(parts_with_ref[-1]["inline_data"]["data"]),
+            live_frame,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
+

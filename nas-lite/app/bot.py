@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import io
 import logging
@@ -45,6 +46,7 @@ from app.config import (
 )
 from app.media import (
     MAX_TELEGRAM_VIDEO_BYTES,
+    SELECTABLE_GEMINI_MODELS,
     LiteGeminiAnalyzer,
     TapoMediaClient,
     TapoOnvifPtzClient,
@@ -132,7 +134,10 @@ class LitePetMonitorBot:
             key: self._build_camera_runtime(entry)
             for key, entry in self.store.config.cameras.items()
         }
-        self.analyzer = LiteGeminiAnalyzer(self.store.config.gemini_api_key, settings.gemini_model)
+        self.analyzer = LiteGeminiAnalyzer(
+            self.store.config.gemini_api_key,
+            self.store.config.gemini_model or settings.gemini_model,
+        )
         self.updater = LiteGitHubUpdater(
             repo=settings.github_repo,
             branch=settings.github_branch,
@@ -154,6 +159,9 @@ class LitePetMonitorBot:
         self._last_daily_sent = ""
         self._missing_key_warned = False
         self._ip_wizard: dict[int, dict[str, Any]] = {}
+        self._pet_refs_dir = Path(settings.data_dir) / "pet_refs"
+        self._pending_pet_ref: dict[int, str] = {}
+        self._pet_ref_cache: dict[str, bytes] = {}
 
         # 即時監控診斷總計（供 /status 顯示系統是否正常作動與略過原因）
         self._frames_received = 0
@@ -164,6 +172,144 @@ class LitePetMonitorBot:
         self._pet_alerts_sent = 0
         self._skipped_count = 0
         self._last_event_summary = "尚無動態觸發"
+
+    def _load_pet_ref_images(self) -> dict[str, bytes]:
+        """載入已上傳的寵物參考照並快取於記憶體，供 Gemini Few-Shot 外觀比對。"""
+        refs: dict[str, bytes] = {}
+        for pet_name in self.cfg.pet_profiles.keys():
+            fn = self.cfg.pet_ref_photos.get(pet_name, "").strip()
+            if not fn:
+                continue
+            cached = self._pet_ref_cache.get(pet_name)
+            if cached:
+                refs[pet_name] = cached
+                continue
+            p = self._pet_refs_dir / fn
+            if p.exists():
+                try:
+                    data = p.read_bytes()
+                    if data:
+                        self._pet_ref_cache[pet_name] = data
+                        refs[pet_name] = data
+                except Exception:
+                    pass
+        return refs
+
+    def _save_pet_ref_bytes(self, pet_name: str, data: bytes) -> Path:
+        self._pet_refs_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.md5(pet_name.encode("utf-8")).hexdigest()[:10]
+        filename = f"ref_{digest}.jpg"
+        target = self._pet_refs_dir / filename
+        target.write_bytes(data)
+        self.store.set_pet_ref_photo(pet_name, filename)
+        self._pet_ref_cache[pet_name] = data
+        return target
+
+    def _clear_pet_ref_files(self, pet_name: str | None = None) -> None:
+        removed_files = self.store.clear_pet_ref_photos(pet_name)
+        if pet_name is None:
+            self._pet_ref_cache.clear()
+        else:
+            self._pet_ref_cache.pop(pet_name, None)
+        for fn in removed_files:
+            try:
+                (self._pet_refs_dir / fn).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _render_model_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+        cur = self.analyzer.model
+        text = (
+            "🤖 <b>選擇 Gemini AI 寵物辨識模型</b>\n"
+            f"目前使用：<code>{html.escape(cur)}</code>\n\n"
+            "• <b>3.5 Flash-Lite</b>：最快、最省額度，適合 24 小時 3 鏡頭高頻監控\n"
+            "• <b>3.8 Flash</b>：視覺細節與行為推理更精準（推薦辨識遠距離／細微狀態）\n"
+            "• <b>4 Hydrogen</b>：最新多模態世代（若 API Key 尚未開放會自動備援）"
+        )
+        rows = [
+            [
+                InlineKeyboardButton(
+                    f"{'✅ ' if m_id == cur else ''}{label}",
+                    callback_data=f"cfg:set_model:{m_id}",
+                )
+            ]
+            for m_id, label in SELECTABLE_GEMINI_MODELS
+        ]
+        rows.append([InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main")])
+        return text, InlineKeyboardMarkup(rows)
+
+    def _render_pet_refs_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+        pet_names = list(self.cfg.pet_profiles.keys())
+        loaded = self._load_pet_ref_images()
+        lines = [
+            f"🐶 <b>狗狗專屬參考照管理（已設定 {len(loaded)}/{len(pet_names)} 隻）</b>",
+            "上傳 Natasha 與 Wanda 的清楚照片後，AI 每次判讀都會附上標準照比對，大幅提升辨識準確率！",
+            "",
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        for idx, name in enumerate(pet_names):
+            has_ref = name in loaded
+            lines.append(f"• <b>{html.escape(name)}</b>：{'🟢 已設定參考照' if has_ref else '⬜ 尚未設定'}")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"📸 {'更換' if has_ref else '上傳'}【{name}】參考照",
+                        callback_data=f"petref:ask:{idx}",
+                    )
+                ]
+            )
+        if loaded:
+            rows.append(
+                [
+                    InlineKeyboardButton("👁️ 查看參考照", callback_data="petref:view"),
+                    InlineKeyboardButton("🗑️ 清除全部", callback_data="petref:clear"),
+                ]
+            )
+        rows.append([InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main")])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    @_authorized_only
+    async def handle_photo_upload(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.message.photo or not update.effective_chat:
+            return
+        chat_id = update.effective_chat.id
+        pet_name = self._pending_pet_ref.pop(chat_id, "")
+        if not pet_name and update.message.caption:
+            cap = update.message.caption.strip().lower()
+            for candidate in self.cfg.pet_profiles.keys():
+                if candidate.lower() in cap:
+                    pet_name = candidate
+                    break
+        if not pet_name:
+            return
+
+        # 挑選寬度 <= 1024px 的適中解析度照片，兼顧辨識清晰度與低記憶體／低 Token
+        photos = update.message.photo
+        chosen = photos[-1]
+        for p in reversed(photos):
+            if getattr(p, "width", 9999) <= 1024:
+                chosen = p
+                break
+
+        try:
+            tg_file = await chosen.get_file()
+            raw_bytes = bytes(await tg_file.download_as_bytearray())
+            if not raw_bytes:
+                raise RuntimeError("下載照片內容為空")
+            self._save_pet_ref_bytes(pet_name, raw_bytes)
+        except Exception as exc:
+            await update.message.reply_text(
+                f"❌ 儲存【{html.escape(pet_name)}】參考照失敗：<code>{html.escape(str(exc))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        text, kb = self._render_pet_refs_menu()
+        await update.message.reply_text(
+            f"✅ 已永久儲存 <b>【{html.escape(pet_name)}】</b> 專屬參考照（{len(raw_bytes) // 1024} KB）！之後每次 AI 辨識都會自動比對。\n\n{text}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
 
     def _default_subnet_prefix(self) -> str:
         ip = self._active_tapo_ip()
@@ -549,6 +695,7 @@ class LitePetMonitorBot:
                 frames,
                 zone_hint=zone_hint,
                 pet_profiles=self.cfg.pet_profiles,
+                pet_ref_images=self._load_pet_ref_images(),
             )
 
         accepted, reject_reason = evaluate_pet_only_filter(
@@ -808,6 +955,7 @@ class LitePetMonitorBot:
                 [img],
                 zone_hint=f"【{cam.entry.name}】定時在鏡巡檢（即使寵物靜止睡覺也請回報）",
                 pet_profiles=self.cfg.pet_profiles,
+                pet_ref_images=self._load_pet_ref_images(),
             )
             if vision is None:
                 had_error = True
@@ -982,6 +1130,7 @@ class LitePetMonitorBot:
                     [img],
                     zone_hint=f"【{cam.entry.name}】主人主動查詢即時在鏡狀態（即使靜止睡覺也請完整辨識）",
                     pet_profiles=self.cfg.pet_profiles,
+                    pet_ref_images=self._load_pet_ref_images(),
                 )
                 if vision is None:
                     err_msg = self.analyzer.last_error or "未知錯誤"
@@ -1191,6 +1340,7 @@ class LitePetMonitorBot:
                     [img],
                     zone_hint=f"主動掃描找狗狗（目前角度：{angle_label}）",
                     pet_profiles=self.cfg.pet_profiles,
+                    pet_ref_images=self._load_pet_ref_images(),
                 )
                 if vision is None:
                     return False
@@ -1433,6 +1583,8 @@ class LitePetMonitorBot:
             f"{k}（{v}）" for k, v in c.pet_profiles.items()
         ) if c.pet_profiles else "不限寵物"
         cams_desc = "、".join(f"{cam.entry.name}({cam.media.current_ip})" for cam in self._cams.values())
+        ref_count = len(self._load_pet_ref_images())
+        pet_total = len(c.pet_profiles)
         checkin_desc = f"每 <b>{c.checkin_interval_minutes} 分鐘</b>" if c.checkin_interval_minutes > 0 else "⚪ 關閉"
         oov_desc = f"超過 <b>{c.out_of_view_alert_minutes} 分鐘</b>提醒" if c.out_of_view_alert_minutes > 0 else "⚪ 關閉"
         text = (
@@ -1440,6 +1592,8 @@ class LitePetMonitorBot:
             "（所有調整皆立即生效並永久保存於 NAS）\n\n"
             f"• 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_desc)}）\n"
             f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
+            f"• 狗狗專屬參考照：<b>{ref_count}/{pet_total} 隻</b>（上傳正面照可大幅提升認狗準確率）\n"
+            f"• AI 辨識模型：<code>{html.escape(self.analyzer.model)}</code>\n"
             f"• 防拍人保護：{person_desc}\n"
             f"• 定時在鏡巡檢：{checkin_desc}（平安照片：{'開' if c.checkin_send_periodic_photo else '關'}）\n"
             f"• 離鏡太久提醒：{oov_desc}\n"
@@ -1451,7 +1605,6 @@ class LitePetMonitorBot:
             f"• Gemini 行為判讀：{ai_desc}\n"
             f"• 每日定時日報：{c.daily_report_time or '關閉'}\n"
             f"• 授權 iPhone / 群組數：<b>{len(c.allowed_chat_ids)}</b>\n\n"
-            "💡 新增攝影機：<code>/addcam 房間 192.168.0.XX</code>　管理：<code>/cams</code>\n"
             "💡 更改狗狗名稱：<code>/setpets Natasha:白色毛色的狗狗,Wanda:黃色或米黃色毛色的狗狗</code>"
         )
         kb = InlineKeyboardMarkup(
@@ -1461,6 +1614,13 @@ class LitePetMonitorBot:
                         "⚡ 一鍵高頻即時追蹤（5分巡檢＋15秒冷卻＋影片）",
                         callback_data="cfg:preset_realtime",
                     )
+                ],
+                [
+                    InlineKeyboardButton("🤖 切換 AI 模型", callback_data="cfg:menu_model"),
+                    InlineKeyboardButton(
+                        f"🐶 狗狗參考照（{ref_count}/{pet_total}）",
+                        callback_data="petref:menu",
+                    ),
                 ],
                 [
                     InlineKeyboardButton(
@@ -1592,6 +1752,7 @@ class LitePetMonitorBot:
         }
         if label in icon_labels:
             self._ip_wizard.pop(chat_id, None)
+            self._pending_pet_ref.pop(chat_id, None)
 
         if label == "🐾 寵物現況":
             asyncio.create_task(self._send_live_pet_status(chat_id))
@@ -2706,6 +2867,7 @@ class LitePetMonitorBot:
                     [img],
                     zone_hint=f"【{cam.entry.name}】手動即時測試",
                     pet_profiles=self.cfg.pet_profiles,
+                    pet_ref_images=self._load_pet_ref_images(),
                 )
 
             accepted, reject_reason = evaluate_pet_only_filter(
@@ -3134,8 +3296,65 @@ class LitePetMonitorBot:
             ok = await self.ptz.move_step(float(sx), float(sy))
             await q.answer("已微調鏡頭" if ok else "ONVIF 控制失敗，請確認 Tapo 帳密與 2020 埠")
         elif data == "cfg:main":
+            self._pending_pet_ref.pop(cid, None)
             await q.answer()
             t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_model":
+            await q.answer()
+            t, kb = self._render_model_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("cfg:set_model:"):
+            model_id = data.split(":", 2)[2].strip()
+            self.store.set_gemini_model(model_id)
+            self.analyzer.model = model_id
+            await q.answer(f"已切換 AI 模型為 {model_id}", show_alert=True)
+            t, kb = self._render_settings()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "petref:menu":
+            self._pending_pet_ref.pop(cid, None)
+            await q.answer()
+            t, kb = self._render_pet_refs_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("petref:ask:"):
+            pet_names = list(self.cfg.pet_profiles.keys())
+            try:
+                pet_name = pet_names[int(data.split(":", 2)[2])]
+            except Exception:
+                await q.answer("找不到該寵物", show_alert=True)
+                return
+            self._pending_pet_ref[cid] = pet_name
+            await q.answer(f"請直接傳送【{pet_name}】的照片")
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ 取消上傳", callback_data="petref:menu")]]
+            )
+            await q.edit_message_text(
+                f"📸 <b>請直接從手機相簿傳送一張清楚的【{html.escape(pet_name)}】照片</b>\n"
+                "（建議光線明亮、能看清楚毛色與臉部的正面或側面照，傳送後即自動保存並啟用比對！）",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        elif data == "petref:view":
+            loaded = self._load_pet_ref_images()
+            if not loaded:
+                await q.answer("尚未設定任何參考照", show_alert=True)
+                return
+            await q.answer(f"傳送 {len(loaded)} 張參考照中...")
+            for p_name, p_bytes in loaded.items():
+                try:
+                    await self._send_photo_safe(
+                        chat_id=cid,
+                        image_bytes=p_bytes,
+                        filename=f"ref_{p_name}.jpg",
+                        caption=f"🐶 <b>【{html.escape(p_name)}】目前認狗參考照</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+        elif data == "petref:clear":
+            self._clear_pet_ref_files()
+            await q.answer("已清除全部參考照")
+            t, kb = self._render_pet_refs_menu()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:preset_realtime":
             self.cfg.checkin_interval_minutes = 5
@@ -3447,6 +3666,7 @@ class LitePetMonitorBot:
         ]:
             app.add_handler(CommandHandler(name, handler))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
+        app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo_upload))
         app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_icon_menu)
         )
