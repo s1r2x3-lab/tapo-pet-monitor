@@ -181,7 +181,7 @@ class TapoMediaClient:
     async def probe_rtsp_status(
         self, stream: str = "stream1", timeout: float = 2.5
     ) -> tuple[bool, str, int]:
-        """快速以純 Python 執行 RTSP DESCRIBE + Digest 驗證，2 秒內精準區分離線、401 帳密／第三方相容性、453 連線滿與非 RTSP 裝置。
+        """快速 2.5 秒以單一連線執行 RTSP OPTIONS 探測，區分離線、非 RTSP 裝置與 453 連線滿；實際帳密驗證交由 FFmpeg 原生處理避免跨連線 nonce 誤判。
 
         回傳 (ok_to_proceed, error_message, rtsp_status_code)。
         """
@@ -190,22 +190,16 @@ class TapoMediaClient:
         cam_tag = f"【{self.camera.name}】" if self.camera is not None else ""
         uri = f"rtsp://{ip}:{port}/{stream}"
 
-        async def _send_describe(
-            cseq: int, auth_header: str = ""
-        ) -> tuple[int, str, str]:
+        try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(ip, port), timeout=timeout
             )
             try:
-                req_lines = [
-                    f"DESCRIBE {uri} RTSP/1.0",
-                    f"CSeq: {cseq}",
-                    "User-Agent: LibVLC/3.0.20",
-                    "Accept: application/sdp",
-                ]
-                if auth_header:
-                    req_lines.append(f"Authorization: {auth_header}")
-                req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
+                req = (
+                    f"OPTIONS {uri} RTSP/1.0\r\n"
+                    "CSeq: 1\r\n"
+                    "User-Agent: LibVLC/3.0.20\r\n\r\n"
+                ).encode("ascii")
                 writer.write(req)
                 await asyncio.wait_for(writer.drain(), timeout=timeout)
                 buf = b""
@@ -218,16 +212,12 @@ class TapoMediaClient:
                 first_line = text.splitlines()[0].strip() if text.splitlines() else ""
                 m = re.match(r"^RTSP/\d\.\d\s+(\d{3})", first_line)
                 code = int(m.group(1)) if m else 0
-                return code, first_line, text
             finally:
                 writer.close()
                 try:
                     await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
                 except Exception:
                     pass
-
-        try:
-            code, first_line, raw_resp = await _send_describe(1)
         except OSError:
             return (
                 False,
@@ -246,47 +236,8 @@ class TapoMediaClient:
         if code == 0:
             return (
                 False,
-                f"{cam_tag}{ip}:{port} 回應非 RTSP 格式（{first_line[:40] or '空回應'}），請確認此 IP 是否確實為新 Tapo C200",
+                f"{cam_tag}{ip}:{port} 回應非 RTSP 格式（{first_line[:40] or '空回應'}），請確認此 IP 是否確實為 Tapo C200",
                 0,
-            )
-
-        if code == 401:
-            user = self.current_user
-            pwd = self.current_password
-            auth_hdr = ""
-            realm_m = re.search(r'realm="([^"]+)"', raw_resp, re.IGNORECASE)
-            nonce_m = re.search(r'nonce="([^"]+)"', raw_resp, re.IGNORECASE)
-            if realm_m and nonce_m:
-                realm = realm_m.group(1)
-                nonce = nonce_m.group(1)
-                ha1 = hashlib.md5(f"{user}:{realm}:{pwd}".encode("utf-8")).hexdigest()
-                ha2 = hashlib.md5(f"DESCRIBE:{uri}".encode("utf-8")).hexdigest()
-                resp_hash = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
-                auth_hdr = (
-                    f'Digest username="{user}", realm="{realm}", '
-                    f'nonce="{nonce}", uri="{uri}", response="{resp_hash}"'
-                )
-            elif "basic" in raw_resp.lower():
-                b64 = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
-                auth_hdr = f"Basic {b64}"
-
-            if auth_hdr:
-                try:
-                    code, _, _ = await _send_describe(2, auth_hdr)
-                except asyncio.TimeoutError:
-                    return (
-                        False,
-                        f"{cam_tag}{ip} 驗證後無回應（請確認新 C200 未開啟隱私模式，或於 Tapo App 重開機一次）",
-                        0,
-                    )
-                except Exception:
-                    return True, "", 401
-
-        if code == 401:
-            return (
-                False,
-                f"{cam_tag}{ip} Tapo 帳號密碼不符 (401)！請在 Tapo App 確認此台的「攝影機設定 → 進階設定 → 攝影機帳號」與客廳那台完全相同，並開啟「第三方相容性」",
-                401,
             )
         if code in {453, 503}:
             return (
@@ -304,6 +255,7 @@ class TapoMediaClient:
 
     async def capture_snapshot(self, stream: str = "stream1", timeout: float = 12.0) -> bytes:
         url = self.rtsp_url(stream)
+        ip = self.current_ip
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -354,11 +306,15 @@ class TapoMediaClient:
             except Exception:
                 pass
             suffix = f"（{err_tail[:100]}）" if err_tail else "（可能 RTSP 連線數已滿、Wi-Fi 訊號不穩，或新 C200 需在 Tapo App 重開機一次）"
-            raise RuntimeError(f"擷取 Tapo {stream} 畫面逾時{suffix}")
+            raise RuntimeError(f"擷取 {ip} {stream} 畫面逾時{suffix}")
 
         if proc.returncode != 0 or not stdout:
             err = stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"FFmpeg 擷取截圖失敗：{err or '無畫面資料'}")
+            if "401" in err or "Unauthorized" in err:
+                raise RuntimeError(
+                    f"{ip} Tapo 帳號密碼不符 (401)，請確認此台 Tapo App 的「攝影機帳號」與「第三方相容性」設定"
+                )
+            raise RuntimeError(f"FFmpeg 擷取 {ip} 截圖失敗：{err or '無畫面資料'}")
         return stdout
 
     async def capture_burst_frames(
