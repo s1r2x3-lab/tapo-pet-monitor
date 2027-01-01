@@ -632,18 +632,23 @@ class LitePetMonitorBot:
         return time.time() < self._muted_until
 
     async def _capture_snapshot_resilient(self, cam_key: str | None = None) -> bytes:
-        """高可靠截圖：先做 2.5 秒 RTSP 驗證診斷；若該台 Tapo 2 連線額滿，改用溫和讓出該台背景串流槽位再重試。"""
+        """高可靠極速截圖：已連線鏡頭略過多餘 RTSP 探測直抓；若 Tapo 2 連線額滿，溫和讓出該台背景串流槽位再重試。"""
         cam = self._get_cam(cam_key) or self._primary_cam()
         async with cam.snapshot_lock:
-            ok_probe, probe_err, rtsp_code = await cam.media.probe_rtsp_status(
-                "stream1", timeout=2.5
-            )
-            if not ok_probe and rtsp_code not in {453, 503}:
-                raise RuntimeError(probe_err)
+            if cam.stream_connected:
+                ok_probe = True
+                probe_err = ""
+                rtsp_code = 200
+            else:
+                ok_probe, probe_err, rtsp_code = await cam.media.probe_rtsp_status(
+                    "stream1", timeout=1.5
+                )
+                if not ok_probe and rtsp_code not in {453, 503}:
+                    raise RuntimeError(probe_err)
 
             if ok_probe:
                 try:
-                    return await cam.media.capture_snapshot("stream1", timeout=10.0)
+                    return await cam.media.capture_snapshot("stream1", timeout=8.0)
                 except Exception as first_exc:
                     err_str = str(first_exc)
                     # 若明確是驗證失敗（401）或找不到路徑（404），不需浪費時間重試
@@ -1636,13 +1641,22 @@ class LitePetMonitorBot:
             return
         cams = list(self._cams.values())
         now_ts = time.time()
+        status_msg = None
+        try:
+            status_msg = await self._app.bot.send_message(
+                chat_id=chat_id,
+                text=f"⏳ 正在並行擷取 <b>{len(cams)} 台</b>鏡頭即時畫面並分析毛孩現況...",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
 
         async def _inspect_one(
             cam: _CameraRuntime,
         ) -> tuple[_CameraRuntime, bytes | None, Any, str, str]:
             try:
                 img = await asyncio.wait_for(
-                    self._capture_snapshot_resilient(cam.entry.key), timeout=20.0
+                    self._capture_snapshot_resilient(cam.entry.key), timeout=15.0
                 )
             except Exception as exc:
                 return (
@@ -1661,12 +1675,13 @@ class LitePetMonitorBot:
                     zone_hint=f"【{cam.entry.name}】主人主動查詢即時在鏡狀態（即使靜止睡覺也請完整辨識）",
                     pet_profiles=self.cfg.pet_profiles,
                     pet_ref_images=self._load_pet_ref_images(),
+                    fast_mode=True,
                 )
                 if vision is None:
                     err_msg = self.analyzer.last_error or "未知錯誤"
             return (cam, img, vision, err_msg, "")
 
-        # 多台攝影機並行截圖與 AI 辨識，3 台總耗時縮短約 3 倍
+        # 多台攝影機並行截圖與 AI 辨識，3 台總耗時大幅縮短
         gathered = await asyncio.gather(*(_inspect_one(c) for c in cams))
 
         results: list[tuple[_CameraRuntime, bytes, Any, str]] = []
@@ -1709,9 +1724,16 @@ class LitePetMonitorBot:
             )
 
         if not results:
+            err_text = "❌ <b>所有攝影機目前都無法擷取即時畫面</b>\n" + "\n".join(errors)
+            if status_msg is not None:
+                try:
+                    await status_msg.edit_text(err_text, parse_mode=ParseMode.HTML)
+                    return
+                except Exception:
+                    pass
             await self._app.bot.send_message(
                 chat_id=chat_id,
-                text="❌ <b>所有攝影機目前都無法擷取即時畫面</b>\n" + "\n".join(errors),
+                text=err_text,
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -1736,11 +1758,11 @@ class LitePetMonitorBot:
             ]
         )
 
-        auto_clip_note = (
-            self.cfg.auto_record_clip and bool(clip_targets)
-        )
-        for idx, (cam, img, vision, err_msg) in enumerate(results):
-            is_last = idx == len(results) - 1
+        auto_clip_note = self.cfg.auto_record_clip and bool(clip_targets)
+
+        def _build_caption(
+            cam: _CameraRuntime, vision: Any, err_msg: str, is_last: bool
+        ) -> str:
             lines = [f"🐾 <b>【{html.escape(cam.entry.name)}】即時畫面（{t_str}）</b>"]
             if err_msg:
                 lines.append(f"⚠️ AI 辨識暫時失敗：<code>{html.escape(err_msg)}</code>")
@@ -1756,28 +1778,57 @@ class LitePetMonitorBot:
                 lines.append(presence_html)
                 if auto_clip_note:
                     cam_lbls = "、".join(c.entry.name for c, _ in clip_targets)
-                    lines.append(f"\n🎬 <b>正在自動錄製【{html.escape(cam_lbls)}】現場短片，約 {self.cfg.clip_duration_seconds} 秒後傳送...</b>")
+                    lines.append(
+                        f"\n🎬 <b>正在自動錄製【{html.escape(cam_lbls)}】現場短片，約 {self.cfg.clip_duration_seconds} 秒後傳送...</b>"
+                    )
                 if errors:
                     lines.append("")
                     lines.append("⚠️ <b>離線／失敗鏡頭：</b>")
                     lines.extend(errors)
                 if not all_found_pets and any_analyzed:
                     lines.append("\n💡 可點下方「🔍 左右掃描找狗狗」讓全部鏡頭左右找看看！")
+            return "\n".join(lines)
 
+        async def _send_one_photo(
+            cam: _CameraRuntime, img: bytes, caption: str, markup: Any
+        ) -> None:
+            assert self._app is not None
             try:
                 await self._send_photo_safe(
                     chat_id=chat_id,
                     image_bytes=img,
                     filename=f"pet_where_{cam.entry.key}.jpg",
-                    caption="\n".join(lines),
+                    caption=caption,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=kb if is_last else None,
+                    reply_markup=markup,
                 )
             except Exception as exc:
                 await self._app.bot.send_message(
                     chat_id=chat_id,
                     text=f"⚠️ 【{cam.entry.name}】傳送即時照片失敗：{exc}",
                 )
+
+        # 前 N-1 張並行上傳至 Telegram，最後一張附上總覽與快捷按鍵壓軸送出
+        if len(results) > 1:
+            await asyncio.gather(
+                *(
+                    _send_one_photo(cam, img, _build_caption(cam, vision, err_msg, False), None)
+                    for cam, img, vision, err_msg in results[:-1]
+                )
+            )
+        last_cam, last_img, last_vision, last_err = results[-1]
+        await _send_one_photo(
+            last_cam,
+            last_img,
+            _build_caption(last_cam, last_vision, last_err, True),
+            kb,
+        )
+
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
 
         if auto_clip_note:
             for cam, pet_lbl in clip_targets:
@@ -4051,6 +4102,9 @@ class LitePetMonitorBot:
             model_id = data.split(":", 2)[2].strip()
             self.store.set_gemini_model(model_id)
             self.analyzer.model = model_id
+            self.analyzer._dead_models.discard(model_id)
+            self.analyzer._model_429_until.pop(model_id, None)
+            self.analyzer.quota_backoff_until = 0.0
             await q.answer(f"已切換 AI 模型為 {model_id}", show_alert=True)
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)

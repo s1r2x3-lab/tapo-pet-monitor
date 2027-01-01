@@ -264,6 +264,8 @@ class TapoMediaClient:
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "1",
             "-user_agent",
             "LibVLC/3.0.20",
             "-rtsp_transport",
@@ -273,17 +275,17 @@ class TapoMediaClient:
             "-flags",
             "low_delay",
             "-analyzeduration",
-            "1000000",
+            "500000",
             "-probesize",
-            "1000000",
+            "500000",
             "-i",
             url,
             "-vf",
-            "scale='min(1280,iw)':-2",
+            "scale='min(960,iw)':-2",
             "-frames:v",
             "1",
             "-q:v",
-            "4",
+            "5",
             "-f",
             "image2pipe",
             "-vcodec",
@@ -614,13 +616,15 @@ class LiteGeminiAnalyzer:
         self.last_status_code: int = 0
         self._sem: asyncio.Semaphore | None = None
         self._sem_loop: asyncio.AbstractEventLoop | None = None
+        self._dead_models: set[str] = set()
+        self._discovered_models: list[str] | None = None
         self._model_429_until: dict[str, float] = {}
         self.quota_backoff_until: float = 0.0
 
     def _get_sem(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
         if self._sem is None or self._sem_loop is not loop:
-            self._sem = asyncio.Semaphore(2)
+            self._sem = asyncio.Semaphore(3)
             self._sem_loop = loop
         return self._sem
 
@@ -629,14 +633,17 @@ class LiteGeminiAnalyzer:
         return bool(self.api_key)
 
     def _candidate_models(self) -> list[str]:
-        raw = [self.model]
-        for m in FALLBACK_GEMINI_MODELS:
-            if m not in raw:
+        raw: list[str] = []
+        for m in [self.model, *FALLBACK_GEMINI_MODELS, *(self._discovered_models or [])]:
+            if m and m not in raw and m not in self._dead_models:
                 raw.append(m)
+        if not raw:
+            raw = [self.model]
         now = time.time()
         ready = [m for m in raw if now >= self._model_429_until.get(m, 0.0)]
         cooled = [m for m in raw if now < self._model_429_until.get(m, 0.0)]
-        return ready + cooled
+        # 若有未冷卻的模型，優先試它們；若全部都在 429 冷卻中，僅留 1 個探測模型避免浪費數十秒重複撞牆
+        return ready if ready else cooled[:1]
 
     @staticmethod
     def build_content_parts(
@@ -692,6 +699,7 @@ class LiteGeminiAnalyzer:
         pet_profiles: dict[str, str] | None = None,
         pet_ref_images: dict[str, bytes] | None = None,
         is_background: bool = False,
+        fast_mode: bool = False,
     ) -> VisionAnalysis | None:
         if not self.enabled:
             self.last_error = "尚未設定 Gemini API Key"
@@ -745,15 +753,16 @@ class LiteGeminiAnalyzer:
 
         self.last_error = ""
         self.last_status_code = 0
-        timeout_cfg = httpx.Timeout(connect=12.0, read=48.0, write=30.0, pool=15.0)
+        read_timeout = 24.0 if fast_mode else 45.0
+        timeout_cfg = httpx.Timeout(connect=10.0, read=read_timeout, write=20.0, pool=15.0)
         try:
             async with self._get_sem():
                 async with httpx.AsyncClient(timeout=timeout_cfg) as client:
                     tried: set[str] = set()
                     candidates = self._candidate_models()
-                    discovered = False
                     had_404_on_primary = False
                     had_429 = False
+                    rate_limit_hits = 0
                     transient_attempts = 0
                     idx = 0
                     while idx < len(candidates):
@@ -781,6 +790,7 @@ class LiteGeminiAnalyzer:
 
                         self.last_status_code = resp.status_code
                         if resp.status_code == 404:
+                            self._dead_models.add(candidate)
                             if candidate == self.model:
                                 had_404_on_primary = True
                             detail = ""
@@ -792,19 +802,19 @@ class LiteGeminiAnalyzer:
                                 pass
                             self.last_error = f"Gemini HTTP 404 ({candidate}: {detail[:80]})"
                             logger.warning(
-                                "模型 %s 回傳 404（%s），自動嘗試下一個可用模型...",
+                                "模型 %s 回傳 404，已加入略過清單並嘗試下一個可用模型...",
                                 candidate,
-                                detail[:80],
                             )
-                            if idx == len(candidates) and not discovered:
-                                discovered = True
-                                for extra in await self._discover_flash_models(client):
-                                    if extra not in tried and extra not in candidates:
+                            if idx == len(candidates) and self._discovered_models is None:
+                                self._discovered_models = await self._discover_flash_models(client)
+                                for extra in self._discovered_models:
+                                    if extra not in tried and extra not in candidates and extra not in self._dead_models:
                                         candidates.append(extra)
                             continue
 
                         if resp.status_code == 429:
                             had_429 = True
+                            rate_limit_hits += 1
                             # 各模型家族擁有獨立免費配額池：將滿額模型暫時冷卻 5 分鐘並輪替下一個模型
                             self._model_429_until[candidate] = time.time() + 300.0
                             self.last_error = (
@@ -814,10 +824,12 @@ class LiteGeminiAnalyzer:
                                 "模型 %s 額度已滿 (HTTP 429)，冷卻 5 分鐘並自動輪替下一個可用模型...",
                                 candidate,
                             )
-                            if idx == len(candidates) and not discovered:
-                                discovered = True
-                                for extra in await self._discover_flash_models(client):
-                                    if extra not in tried and extra not in candidates:
+                            if fast_mode and rate_limit_hits >= 3:
+                                break
+                            if idx == len(candidates) and self._discovered_models is None:
+                                self._discovered_models = await self._discover_flash_models(client)
+                                for extra in self._discovered_models:
+                                    if extra not in tried and extra not in candidates and extra not in self._dead_models:
                                         candidates.append(extra)
                             continue
 
@@ -1084,7 +1096,8 @@ async def build_daily_highlight(
         seg_files: list[Path] = []
         for idx, src in enumerate(picked):
             seg = tmp_dir / f"seg_{idx:02d}.mp4"
-            cmd_seg = [
+            # 優先零轉碼 -c:v copy（ARMv7 NAS 幾乎 0% CPU、1 秒完成），失敗才退回輕量轉碼
+            cmd_copy = [
                 "ffmpeg",
                 "-y",
                 "-hide_banner",
@@ -1096,30 +1109,64 @@ async def build_daily_highlight(
                 str(src),
                 "-t",
                 str(seg_seconds),
-                "-vf",
-                "scale='min(640,iw)':-2,fps=15",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "30",
-                "-pix_fmt",
-                "yuv420p",
+                "copy",
                 "-an",
+                "-movflags",
+                "+faststart",
                 str(seg),
             ]
+            ok_seg = False
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    *cmd_seg,
+                    *cmd_copy,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-                await asyncio.wait_for(proc.communicate(), timeout=45.0)
+                await asyncio.wait_for(proc.communicate(), timeout=15.0)
                 if proc.returncode == 0 and seg.exists() and seg.stat().st_size >= 1024:
-                    seg_files.append(seg)
+                    ok_seg = True
             except Exception:
-                continue
+                pass
+            if not ok_seg:
+                cmd_reencode = [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-threads",
+                    "1",
+                    "-i",
+                    str(src),
+                    "-t",
+                    str(seg_seconds),
+                    "-vf",
+                    "scale='min(640,iw)':-2,fps=15",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "30",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                    str(seg),
+                ]
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd_reencode,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(proc.communicate(), timeout=45.0)
+                    if proc.returncode == 0 and seg.exists() and seg.stat().st_size >= 1024:
+                        ok_seg = True
+                except Exception:
+                    pass
+            if ok_seg:
+                seg_files.append(seg)
 
         if not seg_files:
             return None, 0
