@@ -611,8 +611,11 @@ class LiteGeminiAnalyzer:
             raw_model = DEFAULT_GEMINI_MODEL
         self.model = raw_model
         self.last_error: str = ""
+        self.last_status_code: int = 0
         self._sem: asyncio.Semaphore | None = None
         self._sem_loop: asyncio.AbstractEventLoop | None = None
+        self._model_429_until: dict[str, float] = {}
+        self.quota_backoff_until: float = 0.0
 
     def _get_sem(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -626,11 +629,14 @@ class LiteGeminiAnalyzer:
         return bool(self.api_key)
 
     def _candidate_models(self) -> list[str]:
-        candidates = [self.model]
+        raw = [self.model]
         for m in FALLBACK_GEMINI_MODELS:
-            if m not in candidates:
-                candidates.append(m)
-        return candidates
+            if m not in raw:
+                raw.append(m)
+        now = time.time()
+        ready = [m for m in raw if now >= self._model_429_until.get(m, 0.0)]
+        cooled = [m for m in raw if now < self._model_429_until.get(m, 0.0)]
+        return ready + cooled
 
     @staticmethod
     def build_content_parts(
@@ -685,9 +691,16 @@ class LiteGeminiAnalyzer:
         zone_hint: str = "",
         pet_profiles: dict[str, str] | None = None,
         pet_ref_images: dict[str, bytes] | None = None,
+        is_background: bool = False,
     ) -> VisionAnalysis | None:
         if not self.enabled:
             self.last_error = "尚未設定 Gemini API Key"
+            return None
+        now_start = time.time()
+        if is_background and now_start < self.quota_backoff_until:
+            remain = int(max(1, self.quota_backoff_until - now_start))
+            self.last_status_code = 429
+            self.last_error = f"Gemini 免費額度冷卻中（約 {remain} 秒後自動恢復）"
             return None
         import httpx
 
@@ -731,6 +744,7 @@ class LiteGeminiAnalyzer:
         }
 
         self.last_error = ""
+        self.last_status_code = 0
         timeout_cfg = httpx.Timeout(connect=12.0, read=48.0, write=30.0, pool=15.0)
         try:
             async with self._get_sem():
@@ -739,6 +753,7 @@ class LiteGeminiAnalyzer:
                     candidates = self._candidate_models()
                     discovered = False
                     had_404_on_primary = False
+                    had_429 = False
                     transient_attempts = 0
                     idx = 0
                     while idx < len(candidates):
@@ -764,6 +779,7 @@ class LiteGeminiAnalyzer:
                                 break
                             continue
 
+                        self.last_status_code = resp.status_code
                         if resp.status_code == 404:
                             if candidate == self.model:
                                 had_404_on_primary = True
@@ -787,7 +803,25 @@ class LiteGeminiAnalyzer:
                                         candidates.append(extra)
                             continue
 
-                        if resp.status_code in {429, 500, 502, 503, 504}:
+                        if resp.status_code == 429:
+                            had_429 = True
+                            # 各模型家族擁有獨立免費配額池：將滿額模型暫時冷卻 5 分鐘並輪替下一個模型
+                            self._model_429_until[candidate] = time.time() + 300.0
+                            self.last_error = (
+                                "Gemini 免費額度暫滿 (HTTP 429)，建議人在家時點「🏠 在家靜音」省額度"
+                            )
+                            logger.warning(
+                                "模型 %s 額度已滿 (HTTP 429)，冷卻 5 分鐘並自動輪替下一個可用模型...",
+                                candidate,
+                            )
+                            if idx == len(candidates) and not discovered:
+                                discovered = True
+                                for extra in await self._discover_flash_models(client):
+                                    if extra not in tried and extra not in candidates:
+                                        candidates.append(extra)
+                            continue
+
+                        if resp.status_code in {500, 502, 503, 504}:
                             transient_attempts += 1
                             detail = ""
                             try:
@@ -809,6 +843,8 @@ class LiteGeminiAnalyzer:
                             continue
 
                         resp.raise_for_status()
+                        self._model_429_until.pop(candidate, None)
+                        self.quota_backoff_until = 0.0
                         text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                         if candidate != self.model and had_404_on_primary:
                             logger.info("已自動切換為可用 Gemini 模型：%s", candidate)
@@ -820,10 +856,15 @@ class LiteGeminiAnalyzer:
                         else:
                             self.last_error = ""
                         return parsed
+            if had_429:
+                # 所有可用模型皆已達 429 額度上限：暫停背景自動呼叫 5 分鐘避免持續耗損
+                self.quota_backoff_until = time.time() + 300.0
+                self.last_status_code = 429
             logger.warning("所有候選 Gemini 模型皆無法使用：%s", self.last_error)
             return None
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
+            self.last_status_code = code
             detail = ""
             try:
                 err_obj = exc.response.json().get("error", {})

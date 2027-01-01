@@ -696,8 +696,49 @@ class TestNasLite(unittest.TestCase):
         self.assertEqual(analyzer.model, "gemini-3.8-flash")
         self.assertEqual(fake_client.post.await_count, 2)
 
+        # 6. HTTP 429 多模型完整輪替（不因第 2 次 429 提前中止）＋冷卻排序＋背景自動退避
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_429.json.return_value = {"error": {"message": "You exceeded your current quota"}}
+
+        fake_client_429 = MagicMock()
+        fake_client_429.__aenter__ = AsyncMock(return_value=fake_client_429)
+        fake_client_429.__aexit__ = AsyncMock(return_value=False)
+        fake_client_429.post = AsyncMock(side_effect=[resp_429, resp_429, resp_429, ok_resp])
+        fake_client_429.get = AsyncMock(return_value=MagicMock(raise_for_status=MagicMock(), json=lambda: {"models": []}))
+        fake_httpx.AsyncClient = lambda **kw: fake_client_429  # type: ignore[attr-defined]
+
+        analyzer_q = LiteGeminiAnalyzer("dummy-key", "gemini-3.8-flash")
+        with patch.dict(sys.modules, {"httpx": fake_httpx}):
+            res2 = asyncio.run(
+                analyzer_q.analyze([b"\xff\xd8LIVE"], pet_profiles={"Natasha": "白", "Wanda": "黃"})
+            )
+        self.assertIsNotNone(res2)
+        self.assertEqual(fake_client_429.post.await_count, 4)
+        # 被 429 的前 3 個模型應被移到候選清單尾端，避免下次再撞牆
+        ordered_after = analyzer_q._candidate_models()
+        self.assertNotEqual(ordered_after[0], "gemini-3.8-flash")
+
+        # 若全部模型都 429 -> 觸發 quota_backoff_until，後續背景呼叫直接跳過不再打 API
+        fake_client_all429 = MagicMock()
+        fake_client_all429.__aenter__ = AsyncMock(return_value=fake_client_all429)
+        fake_client_all429.__aexit__ = AsyncMock(return_value=False)
+        fake_client_all429.post = AsyncMock(return_value=resp_429)
+        fake_client_all429.get = AsyncMock(return_value=MagicMock(raise_for_status=MagicMock(), json=lambda: {"models": []}))
+        fake_httpx.AsyncClient = lambda **kw: fake_client_all429  # type: ignore[attr-defined]
+
+        analyzer_all429 = LiteGeminiAnalyzer("dummy-key", "gemini-3.5-flash-lite")
+        with patch.dict(sys.modules, {"httpx": fake_httpx}):
+            self.assertIsNone(asyncio.run(analyzer_all429.analyze([b"\xff\xd8LIVE"])))
+            self.assertGreater(analyzer_all429.quota_backoff_until, 0.0)
+            calls_before = fake_client_all429.post.await_count
+            bg_res = asyncio.run(analyzer_all429.analyze([b"\xff\xd8LIVE"], is_background=True))
+            self.assertIsNone(bg_res)
+            self.assertEqual(fake_client_all429.post.await_count, calls_before)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

@@ -110,6 +110,8 @@ class _CameraRuntime:
     bark_last_loud_ts: float = 0.0
     last_bark_alert_ts: float = 0.0
     offline_alerted: bool = False
+    next_motion_check_ts: float = 0.0
+    empty_streak: int = 0
 
     def __post_init__(self) -> None:
         self.monitor_resume_event.set()
@@ -836,8 +838,10 @@ class LitePetMonitorBot:
                             )
                             if (
                                 not cam.analyzing
+                                and now_ts >= cam.next_motion_check_ts
+                                and now_ts >= self.analyzer.quota_backoff_until
                                 and (now_ts - cam.last_alert_ts) >= eff_cd
-                                and (now_ts - cam.last_check_ts) >= 3.0
+                                and (now_ts - cam.last_check_ts) >= 5.0
                             ):
                                 cam.analyzing = True
                                 cam.last_check_ts = now_ts
@@ -977,6 +981,7 @@ class LitePetMonitorBot:
                 zone_hint=f"【{cam_name}】🔊 麥克風偵測到持續 {duration_sec} 秒明顯聲響（{peak_db:.1f} dB），請確認是否為狗狗吠叫、哀鳴或焦慮",
                 pet_profiles=self.cfg.pet_profiles,
                 pet_ref_images=self._load_pet_ref_images(),
+                is_background=True,
             )
             # 嚴格防拍人：若有人在畫面中且開啟防拍人，略過（可能是人在講話）
             if self.cfg.ignore_when_person_present and vision is not None and vision.has_person:
@@ -1136,6 +1141,7 @@ class LitePetMonitorBot:
                 zone_hint=zone_hint,
                 pet_profiles=self.cfg.pet_profiles,
                 pet_ref_images=self._load_pet_ref_images(),
+                is_background=True,
             )
 
         accepted, reject_reason = evaluate_pet_only_filter(
@@ -1146,6 +1152,19 @@ class LitePetMonitorBot:
             pet_profiles=self.cfg.pet_profiles,
         )
         if not accepted:
+            cam.empty_streak = min(5, cam.empty_streak + 1)
+            if vision is None and self.analyzer.last_status_code == 429:
+                backoff_sec = 120.0
+            elif vision is not None and vision.has_person:
+                # 畫面有人活動（例如家人看電視或煮飯）：退避 60~120 秒，避免每幾秒狂呼叫 Gemini 耗盡配額
+                backoff_sec = min(120.0, 60.0 + 30.0 * (cam.empty_streak - 1))
+            elif vision is not None and not vision.has_pet:
+                # 電視閃動或光影雜訊：退避 20~60 秒
+                backoff_sec = min(60.0, 20.0 * cam.empty_streak)
+            else:
+                backoff_sec = 30.0
+            cam.next_motion_check_ts = time.time() + backoff_sec
+
             detail_reason = reject_reason
             if vision is None and self.analyzer.last_error:
                 detail_reason = f"{reject_reason}（{self.analyzer.last_error}）"
@@ -1153,8 +1172,11 @@ class LitePetMonitorBot:
             msg = f"{now_str} [{cam_name}] ⏭️ {detail_reason}"
             cam.last_event_summary = msg
             self._last_event_summary = msg
-            logger.info("[%s] 已略過本次動態觸發：%s", cam_name, detail_reason)
+            logger.info("[%s] 已略過本次動態觸發（退避 %.0f 秒）：%s", cam_name, backoff_sec, detail_reason)
             return
+
+        cam.empty_streak = 0
+        cam.next_motion_check_ts = 0.0
 
         behavior_tag = ""
         anomaly_severity = "none"
@@ -1423,6 +1445,8 @@ class LitePetMonitorBot:
                 if any(c.analyzing for c in self._cams.values()) or self._ptz_scan_lock.locked():
                     continue
                 now = time.time()
+                if now < self.analyzer.quota_backoff_until:
+                    continue
                 if (now - self._last_checkin_ts) < interval_min * 60:
                     continue
                 self._last_checkin_ts = now
@@ -1435,6 +1459,8 @@ class LitePetMonitorBot:
     async def _perform_periodic_checkin(self) -> None:
         if self._app is None or not self.analyzer.enabled:
             return
+        if time.time() < self.analyzer.quota_backoff_until:
+            return
         cams_to_check = [c for c in self._cams.values() if c.stream_connected] or list(self._cams.values())
         now_ts = time.time()
         all_found_pets: set[str] = set()
@@ -1444,6 +1470,9 @@ class LitePetMonitorBot:
         had_error = False
 
         for cam in cams_to_check:
+            if time.time() < self.analyzer.quota_backoff_until:
+                had_error = True
+                break
             try:
                 img = await self._capture_snapshot_resilient(cam.entry.key)
             except Exception as exc:
@@ -1456,6 +1485,7 @@ class LitePetMonitorBot:
                 zone_hint=f"【{cam.entry.name}】定時在鏡巡檢（即使寵物靜止睡覺也請回報）",
                 pet_profiles=self.cfg.pet_profiles,
                 pet_ref_images=self._load_pet_ref_images(),
+                is_background=True,
             )
             if vision is None:
                 had_error = True
@@ -4070,15 +4100,15 @@ class LitePetMonitorBot:
             t, kb = self._render_pet_refs_menu()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:preset_realtime":
-            self.cfg.checkin_interval_minutes = 5
+            self.cfg.checkin_interval_minutes = 10
             self.cfg.out_of_view_alert_minutes = 30
             self.cfg.checkin_send_periodic_photo = True
             self.cfg.cooldown_seconds = 15
-            self.cfg.motion_threshold = 0.015
+            self.cfg.motion_threshold = 0.025
             self.cfg.auto_record_clip = True
             self.cfg.gemini_filter_pets_only = True
             self.store.save()
-            await q.answer("⚡ 已套用高頻即時追蹤（5分巡檢＋15秒冷卻＋自動錄影）！", show_alert=True)
+            await q.answer("⚡ 已套用省額度即時追蹤（10分巡檢＋15秒冷卻＋自動錄影）！", show_alert=True)
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_rec":
