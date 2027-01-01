@@ -54,6 +54,7 @@ from app.media import (
     TapoOnvifPtzClient,
     build_daily_highlight,
     compress_jpeg_for_ai,
+    estimate_call_cost_ntd,
     evaluate_pet_only_filter,
     is_valid_jpeg,
     parse_ffmpeg_rms_db,
@@ -157,6 +158,8 @@ class LitePetMonitorBot:
         self.analyzer = LiteGeminiAnalyzer(
             self.store.config.gemini_api_key,
             self.store.config.gemini_model or settings.gemini_model,
+            daily_limit_check=self._check_daily_ai_budget,
+            on_api_call=self._record_ai_api_call,
         )
         self.updater = LiteGitHubUpdater(
             repo=settings.github_repo,
@@ -180,6 +183,7 @@ class LitePetMonitorBot:
         self._last_checkin_ts = time.time()
         self._ptz_scan_lock = asyncio.Lock()
         self._last_daily_sent = ""
+        self._daily_limit_notified_date = ""
         self._missing_key_warned = False
         self._ip_wizard: dict[int, dict[str, Any]] = {}
         self._pet_refs_dir = Path(settings.data_dir) / "pet_refs"
@@ -241,14 +245,127 @@ class LitePetMonitorBot:
             except Exception:
                 pass
 
+    def _today_str(self) -> str:
+        return datetime.now(self.tz).strftime("%Y-%m-%d")
+
+    def _record_ai_api_call(self) -> None:
+        self.store.increment_ai_usage(self._today_str())
+
+    def _check_daily_ai_budget(self, is_background: bool) -> tuple[bool, str]:
+        """每日 AI 呼叫上限防爆鎖：背景自動監控達上限即煞車，手動查詢（/where、/find）不受影響。"""
+        limit = int(self.cfg.daily_ai_limit)
+        if not is_background or limit <= 0:
+            return True, ""
+        today = self._today_str()
+        used = self.store.get_today_ai_usage(today)
+        if used >= limit:
+            if self._daily_limit_notified_date != today and self._app is not None:
+                self._daily_limit_notified_date = today
+                try:
+                    asyncio.get_running_loop()
+                    asyncio.create_task(self._notify_daily_budget_reached(used, limit))
+                except RuntimeError:
+                    pass
+            return False, f"已達今日 AI 背景防爆上限（{used}/{limit} 次，手動查詢不受影響）"
+        return True, ""
+
+    async def _notify_daily_budget_reached(self, used: int, limit: int) -> None:
+        if self._app is None:
+            return
+        unit_cost = estimate_call_cost_ntd(self.analyzer.model)
+        est_today = used * unit_cost
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "💰 調整上限 / 一鍵切最省模型",
+                        callback_data="cfg:menu_budget",
+                    )
+                ]
+            ]
+        )
+        msg = (
+            f"🛡️ <b>今日 AI 背景防爆上限已觸發（{used} / {limit} 次）</b>\n"
+            f"• 目前模型：<code>{html.escape(self.analyzer.model)}</code>（若綁付費今日預估約 NT${est_today:.1f}）\n"
+            "• <b>背景自動監控 AI</b> 已暫停至午夜 00:00 自動重置，保護額度與帳單不爆表。\n"
+            "• 你仍可隨時點「🐾 寵物現況」、「📸 看即時畫面」或「🔍 找狗狗」手動查詢（不受影響）。"
+        )
+        for cid in list(self.cfg.allowed_chat_ids):
+            try:
+                await self._app.bot.send_message(
+                    chat_id=cid,
+                    text=msg,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+            except Exception:
+                pass
+
+    def _render_budget_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+        today = self._today_str()
+        used = self.store.get_today_ai_usage(today)
+        limit = int(self.cfg.daily_ai_limit)
+        cur_model = self.analyzer.model
+        unit_cost = estimate_call_cost_ntd(cur_model)
+        est_today = used * unit_cost
+        if limit > 0:
+            est_month_cap = limit * 30 * unit_cost
+            limit_line = f"<b>{limit} 次 / 天</b>（若綁付費每月封頂約 <b>NT${est_month_cap:.0f}</b>）"
+        else:
+            limit_line = "<b>♾️ 不設上限</b>（⚠️ 若綁付費請留意帳單）"
+
+        burst_note = "🎞️ 3連拍（耗約 2.5 倍額度）" if self.cfg.burst_analysis_enabled else "📸 單張（最省額度）"
+        text = (
+            "💰 <b>每日 AI 呼叫上限防爆鎖（帳單／額度保護）</b>\n"
+            f"• 目前模型：<code>{html.escape(cur_model)}</code>（付費約 NT${unit_cost:.2f}/次）\n"
+            f"• 今日已呼叫：<b>{used} 次</b>（若綁付費今日預估約 NT${est_today:.1f}）\n"
+            f"• 每日背景上限：{limit_line}\n"
+            f"• 畫面模式：{burst_note}\n\n"
+            "💡 達上限後會自動暫停「背景動態／巡檢 AI」到隔天 00:00，並推播一次提醒；"
+            "你手動點「🐾 寵物現況」或「🔍 找狗狗」依然能正常使用。\n"
+            "推薦直接點下方 <b>「一鍵省錢安全組」</b>：改用 <code>2.5 Flash-Lite</code> ＋ 上限 200 次/天 ＋ 單張辨識，"
+            "免費版最省額度，未來若綁卡每月也穩鎖在 <b>NT$60 以內</b>！"
+        )
+
+        def _cap_btn(val: int, label: str) -> InlineKeyboardButton:
+            return InlineKeyboardButton(
+                f"{'✅ ' if limit == val else ''}{label}",
+                callback_data=f"cfg:set_budget:{val}",
+            )
+
+        rows = [
+            [
+                InlineKeyboardButton(
+                    "💰 一鍵省錢安全組（2.5 Flash-Lite＋上限200＋單張）",
+                    callback_data="cfg:preset_budget_safe",
+                )
+            ],
+            [
+                _cap_btn(100, "100 次/天"),
+                _cap_btn(200, "200 次/天"),
+                _cap_btn(300, "300 次/天"),
+            ],
+            [
+                _cap_btn(500, "500 次/天"),
+                _cap_btn(0, "♾️ 不設上限"),
+            ],
+            [
+                InlineKeyboardButton("🤖 切換 AI 模型", callback_data="cfg:menu_model"),
+                InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main"),
+            ],
+        ]
+        return text, InlineKeyboardMarkup(rows)
+
     def _render_model_menu(self) -> tuple[str, InlineKeyboardMarkup]:
         cur = self.analyzer.model
+        unit_cost = estimate_call_cost_ntd(cur)
         text = (
             "🤖 <b>選擇 Gemini AI 寵物辨識模型</b>\n"
-            f"目前使用：<code>{html.escape(cur)}</code>\n\n"
-            "• <b>3.5 Flash-Lite</b>：最快、最省額度，適合 24 小時 3 鏡頭高頻監控\n"
-            "• <b>3.8 Flash</b>：視覺細節與行為推理更精準（推薦辨識遠距離／細微狀態）\n"
-            "• <b>4 Hydrogen</b>：最新多模態世代（若 API Key 尚未開放會自動備援）"
+            f"目前使用：<code>{html.escape(cur)}</code>（付費約 NT${unit_cost:.2f}/次）\n\n"
+            "• <b>2.5 Flash-Lite（最省推薦）</b>：約 NT$0.01/次，日 200 次月費約 <b>NT$60</b>，適合 24H 長開\n"
+            "• <b>3.5 Flash-Lite（均衡推薦）</b>：約 NT$0.04/次，日 200 次月費約 <b>NT$240</b>，辨識更穩\n"
+            "• <b>3.8 Flash（⚠️ 較貴）</b>：約 NT$0.24/次，視覺最精準但不建議綁卡 24H 長開\n"
+            "• <b>4 Hydrogen（⚠️ 較貴）</b>：約 NT$0.24/次，最新世代（若 Key 未開放自動備援）"
         )
         rows = [
             [
@@ -259,7 +376,12 @@ class LitePetMonitorBot:
             ]
             for m_id, label in SELECTABLE_GEMINI_MODELS
         ]
-        rows.append([InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main")])
+        rows.append(
+            [
+                InlineKeyboardButton("💰 設定每日防爆上限", callback_data="cfg:menu_budget"),
+                InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main"),
+            ]
+        )
         return text, InlineKeyboardMarkup(rows)
 
     def _render_pet_refs_menu(self) -> tuple[str, InlineKeyboardMarkup]:
@@ -2336,6 +2458,19 @@ class LitePetMonitorBot:
         ] + [c.zones[k].name for k in sorted(c.danger_zones) if k in c.zones]
         danger_desc = "、".join(danger_labels) if danger_labels else "尚未指定（建議設「陽台」）"
         offline_desc = f"斷線 {c.offline_alert_minutes} 分鐘通知" if c.offline_alert_minutes > 0 else "⚪ 關閉"
+        used_today = self.store.get_today_ai_usage(self._today_str())
+        unit_cost = estimate_call_cost_ntd(self.analyzer.model)
+        est_today = used_today * unit_cost
+        budget_desc = (
+            f"<b>{used_today} / {c.daily_ai_limit} 次</b>（若付費今日約 NT${est_today:.1f}）"
+            if c.daily_ai_limit > 0
+            else f"<b>{used_today} 次 / 無上限</b>（若付費今日約 NT${est_today:.1f}）"
+        )
+        budget_btn_lbl = (
+            f"💰 防爆上限（{c.daily_ai_limit}/天）"
+            if c.daily_ai_limit > 0
+            else "💰 防爆上限（無）"
+        )
 
         text = (
             "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
@@ -2344,7 +2479,8 @@ class LitePetMonitorBot:
             f"• 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_desc)}）\n"
             f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
             f"• 狗狗專屬參考照：<b>{ref_count}/{pet_total} 隻</b>（上傳正面照大幅提升認狗準確率）\n"
-            f"• AI 辨識模型：<code>{html.escape(self.analyzer.model)}</code>\n"
+            f"• AI 辨識模型：<code>{html.escape(self.analyzer.model)}</code>（付費約 NT${unit_cost:.2f}/次）\n"
+            f"• 今日 AI 用量防爆鎖：{budget_desc}\n"
             f"• 吠叫／哀鳴偵測：{bark_desc}\n"
             f"• 危險電子圍籬：{html.escape(danger_desc)}\n"
             f"• 每日精華短片：{'🟢 開啟（隨日報自動剪輯）' if c.daily_highlight_enabled else '⚪ 關閉'}\n"
@@ -2370,45 +2506,58 @@ class LitePetMonitorBot:
                 ],
                 [
                     InlineKeyboardButton(
-                        "⚡ 一鍵高頻即時追蹤（5分巡檢＋15秒冷卻＋影片）",
+                        "💰 一鍵省錢安全組（2.5 Flash-Lite＋上限200＋單張）",
+                        callback_data="cfg:preset_budget_safe",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "⚡ 一鍵高頻即時追蹤（10分巡檢＋15秒冷卻＋影片）",
                         callback_data="cfg:preset_realtime",
                     )
                 ],
                 [
                     InlineKeyboardButton("🤖 切換 AI 模型", callback_data="cfg:menu_model"),
+                    InlineKeyboardButton(budget_btn_lbl, callback_data="cfg:menu_budget"),
+                ],
+                [
                     InlineKeyboardButton(
                         f"🐶 狗狗參考照（{ref_count}/{pet_total}）",
                         callback_data="petref:menu",
                     ),
-                ],
-                [
                     InlineKeyboardButton(
                         f"🔊 吠叫偵測：{'開' if c.bark_detect_enabled else '關'}",
                         callback_data="bark:menu",
                     ),
+                ],
+                [
                     InlineKeyboardButton(
                         f"⚠️ 危險圍籬（{len(danger_labels)}）",
                         callback_data="danger:menu",
                     ),
-                ],
-                [
                     InlineKeyboardButton(
                         f"🎬 每日精華：{'開' if c.daily_highlight_enabled else '關'}",
                         callback_data="cfg:toggle_highlight",
                     ),
+                ],
+                [
                     InlineKeyboardButton(
                         f"📡 斷線告警：{c.offline_alert_minutes}分" if c.offline_alert_minutes > 0 else "📡 斷線告警：關",
                         callback_data="cfg:cycle_offline",
                     ),
-                ],
-                [
                     InlineKeyboardButton(
                         f"🐾 只測寵物：{'開' if c.gemini_filter_pets_only else '關'}",
                         callback_data="cfg:toggle_ai",
                     ),
+                ],
+                [
                     InlineKeyboardButton(
                         f"🚫 有人不拍：{'開' if c.ignore_when_person_present else '關'}",
                         callback_data="cfg:toggle_no_person",
+                    ),
+                    InlineKeyboardButton(
+                        f"🎞️ 3連拍動作：{'開' if c.burst_analysis_enabled else '關'}",
+                        callback_data="cfg:toggle_burst",
                     ),
                 ],
                 [
@@ -2426,19 +2575,15 @@ class LitePetMonitorBot:
                     ),
                 ],
                 [
-                    InlineKeyboardButton(
-                        f"🎞️ 3連拍動作：{'開' if c.burst_analysis_enabled else '關'}",
-                        callback_data="cfg:toggle_burst",
-                    ),
-                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
-                ],
-                [
                     InlineKeyboardButton("🎚️ 靈敏度", callback_data="cfg:menu_sens"),
                     InlineKeyboardButton("⏱️ 冷卻秒數", callback_data="cfg:menu_cd"),
                     InlineKeyboardButton("🎞️ 短片秒數", callback_data="cfg:menu_len"),
                 ],
                 [
+                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
                     InlineKeyboardButton(f"📷 攝影機管理（{len(self._cams)}台）", callback_data="cams:list"),
+                ],
+                [
                     InlineKeyboardButton("🔄 GitHub 線上更新", callback_data="upd:check"),
                 ],
             ]
@@ -3650,6 +3795,14 @@ class LitePetMonitorBot:
             )
 
         ai_str = f"🟢 已啟用 ({self.analyzer.model})" if self.analyzer.enabled else "⚪ 未啟用"
+        used_today = self.store.get_today_ai_usage(self._today_str())
+        unit_cost = estimate_call_cost_ntd(self.analyzer.model)
+        est_today = used_today * unit_cost
+        ai_budget_str = (
+            f"<b>{used_today} / {self.cfg.daily_ai_limit} 次</b>（若付費今日約 NT${est_today:.1f}）"
+            if self.cfg.daily_ai_limit > 0
+            else f"<b>{used_today} 次 / 無上限</b>（若付費今日約 NT${est_today:.1f}）"
+        )
         pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "全部寵物"
         person_str = (
             "🟢 嚴格略過（有人入鏡不拍不錄）"
@@ -3673,6 +3826,7 @@ class LitePetMonitorBot:
             presence_html,
             "",
             f"• Gemini 行為判讀：{ai_str}",
+            f"• 今日 AI 用量防爆鎖：{ai_budget_str}",
             f"• 鎖定辨識目標：<b>{html.escape(pets_str)}</b>",
             f"• 定時巡檢／離鏡：{checkin_str}",
             f"• 防拍人保護：{person_str}",
@@ -4253,6 +4407,49 @@ class LitePetMonitorBot:
             await q.answer(f"已切換 AI 模型為 {model_id}", show_alert=True)
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:menu_budget":
+            await q.answer()
+            t, kb = self._render_budget_menu()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data.startswith("cfg:set_budget:"):
+            try:
+                new_limit = max(0, int(data.split(":", 2)[2].strip()))
+            except ValueError:
+                await q.answer("數值無效", show_alert=True)
+                return
+            self.store.set_daily_ai_limit(new_limit)
+            used_today = self.store.get_today_ai_usage(self._today_str())
+            if new_limit == 0 or used_today < new_limit:
+                self._daily_limit_notified_date = ""
+            await q.answer(
+                f"已設定每日 AI 背景上限為 {new_limit} 次/天" if new_limit > 0 else "已取消每日上限（請留意額度）",
+                show_alert=True,
+            )
+            t, kb = self._render_budget_menu()
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+        elif data == "cfg:preset_budget_safe":
+            self.store.set_gemini_model("gemini-2.5-flash-lite")
+            self.analyzer.model = "gemini-2.5-flash-lite"
+            self.analyzer._dead_models.discard("gemini-2.5-flash-lite")
+            self.analyzer._model_429_until.pop("gemini-2.5-flash-lite", None)
+            self.analyzer.quota_backoff_until = 0.0
+            self.cfg.daily_ai_limit = 200
+            self.cfg.burst_analysis_enabled = False
+            self.store.save()
+            if self.store.get_today_ai_usage(self._today_str()) < 200:
+                self._daily_limit_notified_date = ""
+            await q.answer(
+                "💰 已套用省錢安全組：2.5 Flash-Lite ＋ 上限 200 次/天 ＋ 單張辨識（若綁卡月封頂約 NT$60）！",
+                show_alert=True,
+            )
+            t, kb = self._render_budget_menu()
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
         elif data == "petref:menu":
             self._pending_pet_ref.pop(cid, None)
             await q.answer()

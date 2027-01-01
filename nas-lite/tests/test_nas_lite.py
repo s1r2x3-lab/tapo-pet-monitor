@@ -477,13 +477,24 @@ class TestNasLite(unittest.TestCase):
         model_ids = [m_id for m_id, _ in SELECTABLE_GEMINI_MODELS]
         self.assertEqual(
             model_ids,
-            ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"],
+            [
+                "gemini-2.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+            ],
         )
         analyzer = LiteGeminiAnalyzer("dummy-key", "gemini-4-hydrogen")
         candidates = analyzer._candidate_models()
         self.assertEqual(candidates[0], "gemini-4-hydrogen")
+        self.assertIn("gemini-2.5-flash-lite", candidates)
         self.assertIn("gemini-3.8-flash", candidates)
         self.assertIn("gemini-3.5-flash-lite", candidates)
+        # 省錢優先：Flash-Lite 系列必排在昂貴的 3.8 Flash 備援之前
+        self.assertLess(
+            candidates.index("gemini-2.5-flash-lite"),
+            candidates.index("gemini-3.8-flash"),
+        )
 
         # build_content_parts：無參考照時只包含提示詞與即時畫面
         live_frame = b"\xff\xd8LIVE_FRAME"
@@ -780,6 +791,124 @@ class TestNasLite(unittest.TestCase):
         asyncio.run(terminate_ffmpeg_gracefully(proc_stuck, term_timeout=0.05))
         proc_stuck.terminate.assert_called_once()
         proc_stuck.kill.assert_called_once()
+
+    def test_daily_ai_budget_guard_and_cost_estimator(self) -> None:
+        import asyncio
+        import json
+        import sys
+        import types
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from app.media import estimate_call_cost_ntd
+
+        # 1. 費用預估正確區分 2.5 Flash-Lite < 3.5 Flash-Lite < 3.8 Flash
+        c_25 = estimate_call_cost_ntd("gemini-2.5-flash-lite")
+        c_35 = estimate_call_cost_ntd("gemini-3.5-flash-lite")
+        c_38 = estimate_call_cost_ntd("gemini-3.8-flash")
+        c_4h = estimate_call_cost_ntd("gemini-4-hydrogen")
+        self.assertLess(c_25, c_35)
+        self.assertLess(c_35, c_38)
+        self.assertEqual(c_38, c_4h)
+
+        # 2. 每日 AI 上限與計數器持久化 + 跨日自動歸零
+        with tempfile.TemporaryDirectory() as tmp:
+            base = BaseSettings(
+                tapo_ip="192.168.0.35",
+                tapo_user="cam",
+                tapo_password="pw",
+                telegram_bot_token="tok",
+                telegram_chat_id=1001,
+                allowed_chat_ids={1001},
+                data_dir=tmp,
+                clips_dir=tmp,
+            )
+            store = LiteConfigStore(base)
+            self.assertEqual(store.config.daily_ai_limit, 200)
+            self.assertEqual(store.get_today_ai_usage("2027-01-01"), 0)
+            self.assertEqual(store.increment_ai_usage("2027-01-01"), 1)
+            self.assertEqual(store.increment_ai_usage("2027-01-01"), 2)
+            store.set_daily_ai_limit(2)
+
+            reloaded = LiteConfigStore(base)
+            self.assertEqual(reloaded.config.daily_ai_limit, 2)
+            self.assertEqual(reloaded.get_today_ai_usage("2027-01-01"), 2)
+            # 跨日歸零
+            self.assertEqual(reloaded.get_today_ai_usage("2027-01-02"), 0)
+
+            # 3. LiteGeminiAnalyzer 背景達上限擋下、手動查詢仍放行且累計
+            fake_httpx = types.ModuleType("httpx")
+
+            class _FakeTimeout:
+                def __init__(self, **kw):
+                    pass
+
+            class _FakeTimeoutExc(Exception):
+                pass
+
+            class _FakeHTTPStatusError(Exception):
+                def __init__(self, resp):
+                    self.response = resp
+
+            fake_httpx.Timeout = _FakeTimeout  # type: ignore[attr-defined]
+            fake_httpx.TimeoutException = _FakeTimeoutExc  # type: ignore[attr-defined]
+            fake_httpx.HTTPStatusError = _FakeHTTPStatusError  # type: ignore[attr-defined]
+
+            resp_200 = MagicMock()
+            resp_200.status_code = 200
+            resp_200.raise_for_status = MagicMock()
+            resp_200.json = lambda: {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "has_pet": True,
+                                            "has_person": False,
+                                            "matched_pets": ["Wanda"],
+                                            "pet_type": "Wanda",
+                                            "activity": "睡覺",
+                                            "summary": "Wanda 正在睡覺",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            fake_client = MagicMock()
+            fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+            fake_client.__aexit__ = AsyncMock(return_value=False)
+            fake_client.post = AsyncMock(return_value=resp_200)
+            fake_httpx.AsyncClient = lambda **kw: fake_client  # type: ignore[attr-defined]
+
+            def _budget_check(is_bg: bool) -> tuple[bool, str]:
+                if not is_bg or reloaded.config.daily_ai_limit <= 0:
+                    return True, ""
+                used = reloaded.get_today_ai_usage("2027-01-01")
+                if used >= reloaded.config.daily_ai_limit:
+                    return False, "已達今日上限"
+                return True, ""
+
+            analyzer = LiteGeminiAnalyzer(
+                "dummy-key",
+                "gemini-2.5-flash-lite",
+                daily_limit_check=_budget_check,
+                on_api_call=lambda: reloaded.increment_ai_usage("2027-01-01"),
+            )
+            with patch.dict(sys.modules, {"httpx": fake_httpx}):
+                # 已 2/2 -> 背景呼叫必須被擋下、完全不打網路
+                bg_res = asyncio.run(analyzer.analyze([b"\xff\xd8LIVE"], is_background=True))
+                self.assertIsNone(bg_res)
+                self.assertIn("上限", analyzer.last_error)
+                self.assertEqual(fake_client.post.await_count, 0)
+
+                # 手動查詢 (is_background=False) 必須放行並把用量記為 3
+                manual_res = asyncio.run(analyzer.analyze([b"\xff\xd8LIVE"], is_background=False))
+                self.assertIsNotNone(manual_res)
+                self.assertEqual(fake_client.post.await_count, 1)
+                self.assertEqual(reloaded.get_today_ai_usage("2027-01-01"), 3)
 
 
 if __name__ == "__main__":

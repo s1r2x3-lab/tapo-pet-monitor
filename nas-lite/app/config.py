@@ -202,6 +202,9 @@ class LiteRuntimeConfig:
     danger_zones: set[str] = field(default_factory=set)
     daily_highlight_enabled: bool = True
     offline_alert_minutes: int = 3  # 0 代表關閉鏡頭斷線告警
+    daily_ai_limit: int = 200  # 每日背景 AI 呼叫上限防爆鎖（0 = 不限）
+    ai_usage_date: str = ""
+    ai_usage_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -233,6 +236,9 @@ class LiteRuntimeConfig:
             "danger_zones": sorted(self.danger_zones),
             "daily_highlight_enabled": self.daily_highlight_enabled,
             "offline_alert_minutes": self.offline_alert_minutes,
+            "daily_ai_limit": self.daily_ai_limit,
+            "ai_usage_date": self.ai_usage_date,
+            "ai_usage_count": self.ai_usage_count,
         }
 
 
@@ -394,6 +400,12 @@ class LiteConfigStore:
             self.config.daily_highlight_enabled = bool(raw["daily_highlight_enabled"])
         if "offline_alert_minutes" in raw:
             self.config.offline_alert_minutes = max(0, min(60, int(raw["offline_alert_minutes"])))
+        if "daily_ai_limit" in raw:
+            self.config.daily_ai_limit = max(0, min(10000, int(raw["daily_ai_limit"])))
+        if "ai_usage_date" in raw:
+            self.config.ai_usage_date = str(raw["ai_usage_date"]).strip()
+        if "ai_usage_count" in raw:
+            self.config.ai_usage_count = max(0, int(raw["ai_usage_count"]))
         if migrated:
             self.save()
 
@@ -557,3 +569,21 @@ class LiteConfigStore:
             enabled = True
         self.save()
         return enabled
+
+    def set_daily_ai_limit(self, limit: int) -> None:
+        self.config.daily_ai_limit = max(0, min(10000, int(limit)))
+        self.save()
+
+    def get_today_ai_usage(self, today_str: str) -> int:
+        if self.config.ai_usage_date != today_str:
+            return 0
+        return self.config.ai_usage_count
+
+    def increment_ai_usage(self, today_str: str) -> int:
+        if self.config.ai_usage_date != today_str:
+            self.config.ai_usage_date = today_str
+            self.config.ai_usage_count = 1
+        else:
+            self.config.ai_usage_count += 1
+        self.save()
+        return self.config.ai_usage_count

@@ -627,9 +627,10 @@ class TapoOnvifPtzClient:
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 SELECTABLE_GEMINI_MODELS: tuple[tuple[str, str], ...] = (
-    ("gemini-3.5-flash-lite", "⚡ 極速省額度（3.5 Flash-Lite）"),
-    ("gemini-3.8-flash", "🎯 精準細膩判讀（3.8 Flash）"),
-    ("gemini-4-hydrogen", "🚀 最新多模態（4 Hydrogen）"),
+    ("gemini-2.5-flash-lite", "💰 最省錢（2.5 Flash-Lite｜約0.01元/次）"),
+    ("gemini-3.5-flash-lite", "⚡ 平衡極速（3.5 Flash-Lite｜約0.04元/次）"),
+    ("gemini-3.8-flash", "🎯 高階細膩（3.8 Flash｜約0.24元/次⚠️較貴）"),
+    ("gemini-4-hydrogen", "🚀 最新世代（4 Hydrogen｜約0.24元/次⚠️較貴）"),
 )
 LEGACY_DEPRECATED_MODELS = {
     "gemini-2.5-flash",
@@ -639,18 +640,38 @@ LEGACY_DEPRECATED_MODELS = {
     "gemini-1.5-flash",
     "gemini-1.5-pro",
 }
+# 備援順序優先低費率 Flash-Lite，避免逾時時誤切昂貴模型增加帳單
 FALLBACK_GEMINI_MODELS = (
+    "gemini-2.5-flash-lite",
     "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
     "gemini-flash-latest",
-    "gemini-flash-lite-latest",
-    "gemini-2.5-flash-lite",
 )
 
 
+def estimate_call_cost_ntd(model: str) -> float:
+    """估算單次含圖辨識若使用付費層（Tier 1）的大約台幣成本（2027/1 官方費率）。"""
+    m = model.strip().lower()
+    if "2.5-flash-lite" in m:
+        return 0.01
+    if "3.5-flash-lite" in m or "3.1-flash-lite" in m or "flash-lite" in m:
+        return 0.04
+    if "3.8-flash" in m or "3.6-flash" in m or "hydrogen" in m:
+        return 0.24
+    return 0.06
+
+
 class LiteGeminiAnalyzer:
-    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+        *,
+        daily_limit_check: Callable[[bool], tuple[bool, str]] | None = None,
+        on_api_call: Callable[[], None] | None = None,
+    ) -> None:
         self.api_key = api_key.strip()
         raw_model = model.strip() or DEFAULT_GEMINI_MODEL
         if raw_model in LEGACY_DEPRECATED_MODELS:
@@ -659,6 +680,8 @@ class LiteGeminiAnalyzer:
         self.model = raw_model
         self.last_error: str = ""
         self.last_status_code: int = 0
+        self._daily_limit_check = daily_limit_check
+        self._on_api_call = on_api_call
         self._sem: asyncio.Semaphore | None = None
         self._sem_loop: asyncio.AbstractEventLoop | None = None
         self._dead_models: set[str] = set()
@@ -749,6 +772,12 @@ class LiteGeminiAnalyzer:
         if not self.enabled:
             self.last_error = "尚未設定 Gemini API Key"
             return None
+        if self._daily_limit_check is not None:
+            allowed_budget, budget_reason = self._daily_limit_check(is_background)
+            if not allowed_budget:
+                self.last_status_code = 429
+                self.last_error = budget_reason
+                return None
         now_start = time.time()
         if is_background and now_start < self.quota_backoff_until:
             remain = int(max(1, self.quota_backoff_until - now_start))
@@ -900,6 +929,11 @@ class LiteGeminiAnalyzer:
                             continue
 
                         resp.raise_for_status()
+                        if self._on_api_call is not None:
+                            try:
+                                self._on_api_call()
+                            except Exception:
+                                pass
                         self._model_429_until.pop(candidate, None)
                         self.quota_backoff_until = 0.0
                         text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
