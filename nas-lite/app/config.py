@@ -195,7 +195,7 @@ class LiteRuntimeConfig:
     zones: dict[str, ZoneRect] = field(default_factory=dict)
     watch_zones: set[str] = field(default_factory=set)  # 空集合代表全畫面偵測
     presence_mode: str = "away"  # "away" 外出警戒 / "home" 在家模式
-    bark_detect_enabled: bool = True
+    bark_detect_enabled: bool = False
     bark_db_threshold: float = -22.0  # -28 靈敏 / -22 標準 / -16 嚴格
     bark_sustained_seconds: int = 8
     danger_cameras: set[str] = field(default_factory=set)

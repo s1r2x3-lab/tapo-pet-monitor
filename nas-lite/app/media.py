@@ -275,17 +275,15 @@ class TapoMediaClient:
             "-flags",
             "low_delay",
             "-analyzeduration",
-            "500000",
+            "1000000",
             "-probesize",
-            "500000",
+            "1000000",
             "-i",
             url,
-            "-vf",
-            "scale='min(960,iw)':-2",
             "-frames:v",
             "1",
             "-q:v",
-            "5",
+            "4",
             "-f",
             "image2pipe",
             "-vcodec",
@@ -300,18 +298,24 @@ class TapoMediaClient:
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            # 先送 SIGTERM 讓 FFmpeg 正常發 RTSP TEARDOWN，避免佔死 Tapo C200 的 2 連線名額
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except Exception:
+                if proc.returncode is None:
+                    proc.kill()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    except Exception:
+                        pass
             err_tail = ""
             if proc.stderr is not None:
                 try:
-                    raw_err = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
+                    raw_err = await asyncio.wait_for(proc.stderr.read(), timeout=0.8)
                     err_tail = raw_err.decode("utf-8", errors="replace").strip()
                 except Exception:
                     pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
             suffix = f"（{err_tail[:100]}）" if err_tail else "（可能 RTSP 連線數已滿、Wi-Fi 訊號不穩，或新 C200 需在 Tapo App 重開機一次）"
             raise RuntimeError(f"擷取 {ip} {stream} 畫面逾時{suffix}")
 

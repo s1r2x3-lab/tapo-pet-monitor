@@ -589,7 +589,7 @@ class LitePetMonitorBot:
             cam.monitor_task.cancel()
         if cam.monitor_proc and cam.monitor_proc.returncode is None:
             try:
-                cam.monitor_proc.kill()
+                cam.monitor_proc.terminate()
             except Exception:
                 pass
         cam.stream_connected = False
@@ -599,7 +599,7 @@ class LitePetMonitorBot:
         proc = cam.monitor_proc
         if proc is not None and proc.returncode is None:
             try:
-                proc.kill()
+                proc.terminate()
             except Exception:
                 pass
 
@@ -648,7 +648,7 @@ class LitePetMonitorBot:
 
             if ok_probe:
                 try:
-                    return await cam.media.capture_snapshot("stream1", timeout=8.0)
+                    return await cam.media.capture_snapshot("stream1", timeout=12.0)
                 except Exception as first_exc:
                     err_str = str(first_exc)
                     # 若明確是驗證失敗（401）或找不到路徑（404），不需浪費時間重試
@@ -668,7 +668,7 @@ class LitePetMonitorBot:
                     # 先送 SIGTERM 讓 FFmpeg 正常發 RTSP TEARDOWN 釋放 Tapo 連線槽位
                     try:
                         proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
                     except Exception:
                         if proc.returncode is None:
                             proc.kill()
@@ -676,16 +676,16 @@ class LitePetMonitorBot:
                                 await asyncio.wait_for(proc.wait(), timeout=1.5)
                             except Exception:
                                 pass
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(2.0)
                 try:
-                    return await cam.media.capture_snapshot("stream1", timeout=12.0)
+                    return await cam.media.capture_snapshot("stream1", timeout=14.0)
                 except Exception as second_exc:
                     logger.warning(
                         "[%s] 讓出連線後 stream1 仍失敗（%s），改抓 stream2...",
                         cam.entry.name,
                         second_exc,
                     )
-                    return await cam.media.capture_snapshot("stream2", timeout=10.0)
+                    return await cam.media.capture_snapshot("stream2", timeout=12.0)
             finally:
                 cam.monitor_resume_event.set()
 
@@ -702,11 +702,9 @@ class LitePetMonitorBot:
                 break
             stream_url = cam.media.rtsp_url("stream2")
             proc: asyncio.subprocess.Process | None = None
-            audio_task: asyncio.Task[None] | None = None
-            stderr_tail: list[str] = []
             got_any_frame = False
-            use_audio = self.cfg.bark_detect_enabled and not cam.audio_unsupported
             try:
+                # 維持 100% 穩定的純影像單連線（-an 略過音軌解碼，零風險不卡住 Tapo C200 RTSP）
                 cmd = [
                     "ffmpeg",
                     "-hide_banner",
@@ -726,40 +724,15 @@ class LitePetMonitorBot:
                     "tcp",
                     "-i",
                     stream_url,
+                    "-an",
+                    "-vf",
+                    f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "gray",
+                    "pipe:1",
                 ]
-                if use_audio:
-                    cmd.extend(
-                        [
-                            "-map",
-                            "0:v:0",
-                            "-vf",
-                            f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
-                            "-f",
-                            "rawvideo",
-                            "-pix_fmt",
-                            "gray",
-                            "pipe:1",
-                            "-map",
-                            "0:a:0?",
-                            "-af",
-                            "asetnsamples=n=8000:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=/dev/stderr",
-                            "-f",
-                            "null",
-                            "-",
-                        ]
-                    )
-                else:
-                    cmd.extend(
-                        [
-                            "-vf",
-                            f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
-                            "-f",
-                            "rawvideo",
-                            "-pix_fmt",
-                            "gray",
-                            "pipe:1",
-                        ]
-                    )
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
@@ -767,25 +740,6 @@ class LitePetMonitorBot:
                 )
                 cam.monitor_proc = proc
                 assert proc.stdout is not None
-                if use_audio and proc.stderr is not None:
-
-                    async def _drain_audio_stderr(stream: asyncio.StreamReader) -> None:
-                        while True:
-                            raw_line = await stream.readline()
-                            if not raw_line:
-                                break
-                            line = raw_line.decode("utf-8", errors="replace").strip()
-                            if not line:
-                                continue
-                            db = parse_ffmpeg_rms_db(line)
-                            if db is not None:
-                                self._handle_audio_rms_sample(cam_key, db, time.time())
-                            elif not line.startswith("frame:"):
-                                stderr_tail.append(line)
-                                if len(stderr_tail) > 5:
-                                    stderr_tail.pop(0)
-
-                    audio_task = asyncio.create_task(_drain_audio_stderr(proc.stderr))
                 prev_frame: bytes | None = None
 
                 while cam_key in self._cams:
@@ -807,10 +761,9 @@ class LitePetMonitorBot:
                         retry_delay = 5.0
                         cam.stream_connected = True
                         logger.info(
-                            "[%s] 已連上 Tapo 子串流 (%s)，開始 1-FPS 輕量寵物動態%s偵測。",
+                            "[%s] 已連上 Tapo 子串流 (%s)，開始 1-FPS 輕量寵物動態偵測。",
                             cam.entry.name,
                             cam.media.current_ip,
-                            "＋吠叫聲響" if use_audio else "",
                         )
                         if cam.offline_alerted:
                             cam.offline_alerted = False
@@ -859,7 +812,12 @@ class LitePetMonitorBot:
                     prev_frame = frame
             except asyncio.CancelledError:
                 if proc and proc.returncode is None:
-                    proc.kill()
+                    try:
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    except Exception:
+                        if proc.returncode is None:
+                            proc.kill()
                 raise
             except Exception as exc:
                 logger.warning("[%s] Tapo 串流監控發生異常：%s", cam.entry.name, exc)
@@ -869,18 +827,17 @@ class LitePetMonitorBot:
                     cam.monitor_proc = None
                 if proc is not None:
                     if proc.returncode is None:
-                        proc.kill()
-                    if audio_task is not None:
-                        audio_task.cancel()
+                        # 一律先送 SIGTERM 讓 FFmpeg 送出 RTSP TEARDOWN，避免佔死 Tapo C200 連線槽位
                         try:
-                            await asyncio.wait_for(audio_task, timeout=1.0)
+                            proc.terminate()
+                            await asyncio.wait_for(proc.wait(), timeout=1.5)
                         except Exception:
-                            pass
-                    err_text = " | ".join(stderr_tail)
+                            if proc.returncode is None:
+                                proc.kill()
+                    err_text = ""
                     paused_intentionally = not cam.monitor_resume_event.is_set()
                     if (
-                        not use_audio
-                        and proc.stderr is not None
+                        proc.stderr is not None
                         and not paused_intentionally
                         and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
                     ):
@@ -899,23 +856,13 @@ class LitePetMonitorBot:
                         and cam_key in self._cams
                         and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
                     ):
-                        if use_audio:
-                            # 若單連線音訊濾鏡失敗，立即自動退回純影像監控，絕不影響動態偵測
-                            cam.audio_unsupported = True
-                            retry_delay = 2.0
-                            logger.warning(
-                                "[%s] 音訊分析濾鏡啟動失敗（%s），自動退回純影像監控。",
-                                cam.entry.name,
-                                err_text or "無音軌",
-                            )
-                        else:
-                            retry_delay = min(60.0, retry_delay * 2.0)
-                            logger.warning(
-                                "[%s] Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
-                                cam.entry.name,
-                                err_text or "無資料",
-                                retry_delay,
-                            )
+                        retry_delay = min(60.0, retry_delay * 2.0)
+                        logger.warning(
+                            "[%s] Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
+                            cam.entry.name,
+                            err_text or "無資料",
+                            retry_delay,
+                        )
 
             if cam_key not in self._cams:
                 break
@@ -1656,7 +1603,7 @@ class LitePetMonitorBot:
         ) -> tuple[_CameraRuntime, bytes | None, Any, str, str]:
             try:
                 img = await asyncio.wait_for(
-                    self._capture_snapshot_resilient(cam.entry.key), timeout=15.0
+                    self._capture_snapshot_resilient(cam.entry.key), timeout=42.0
                 )
             except Exception as exc:
                 return (
@@ -2543,11 +2490,21 @@ class LitePetMonitorBot:
         else:
             targets = list(self._cams.values())
 
+        status_msg = None
+        try:
+            status_msg = await self._app.bot.send_message(
+                chat_id=chat_id,
+                text=f"📸 正在並行擷取 <b>{len(targets)} 台</b>鏡頭即時畫面...",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
         async def _snap_one(cam: _CameraRuntime) -> None:
             assert self._app is not None
             try:
                 img = await asyncio.wait_for(
-                    self._capture_snapshot_resilient(cam.entry.key), timeout=35.0
+                    self._capture_snapshot_resilient(cam.entry.key), timeout=45.0
                 )
                 await self._send_photo_safe(
                     chat_id=chat_id,
@@ -2559,7 +2516,7 @@ class LitePetMonitorBot:
             except asyncio.TimeoutError:
                 await self._app.bot.send_message(
                     chat_id=chat_id,
-                    text=f"❌ 【{cam.entry.name}】擷取逾時（超過 35 秒無回應）",
+                    text=f"❌ 【{cam.entry.name}】擷取逾時（超過 45 秒無回應）",
                 )
             except Exception as exc:
                 await self._app.bot.send_message(
@@ -2568,6 +2525,11 @@ class LitePetMonitorBot:
                 )
 
         await asyncio.gather(*(_snap_one(c) for c in targets))
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
 
     @_authorized_only
     async def cmd_clip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
