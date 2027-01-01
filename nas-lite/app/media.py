@@ -110,6 +110,44 @@ def evaluate_pet_only_filter(
     return True, ""
 
 
+def is_valid_jpeg(data: bytes | bytearray | None) -> bool:
+    """驗證位元組為完整有效的 JPEG（具 SOI 0xFFD8 與 EOI 0xFFD9 標記，避免讀到半寫入畫面）。"""
+    if not data or len(data) < 2048:
+        return False
+    return data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
+
+
+async def terminate_ffmpeg_gracefully(
+    proc: asyncio.subprocess.Process | None,
+    term_timeout: float = 2.0,
+) -> None:
+    """先送 SIGTERM 讓 FFmpeg 送出 RTSP TEARDOWN 釋放 Tapo 連線槽位，逾時才 SIGKILL。"""
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=term_timeout)
+        return
+    except Exception:
+        pass
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+        except Exception:
+            pass
+
+
 class TapoMediaClient:
     """透過系統內建 ffmpeg 直接抓取 Tapo 截圖與零轉碼 MP4 短片（極省 TS-131P CPU）。"""
 
@@ -298,17 +336,7 @@ class TapoMediaClient:
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            # 先送 SIGTERM 讓 FFmpeg 正常發 RTSP TEARDOWN，避免佔死 Tapo C200 的 2 連線名額
-            try:
-                proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=1.5)
-            except Exception:
-                if proc.returncode is None:
-                    proc.kill()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=1.5)
-                    except Exception:
-                        pass
+            await terminate_ffmpeg_gracefully(proc, term_timeout=1.5)
             err_tail = ""
             if proc.stderr is not None:
                 try:
@@ -326,6 +354,8 @@ class TapoMediaClient:
                     f"{ip} Tapo 帳號密碼不符 (401)，請確認此台 Tapo App 的「攝影機帳號」與「第三方相容性」設定"
                 )
             raise RuntimeError(f"FFmpeg 擷取 {ip} 截圖失敗：{err or '無畫面資料'}")
+        if not is_valid_jpeg(stdout):
+            raise RuntimeError(f"FFmpeg 擷取 {ip} {stream} 影像不完整（{len(stdout)} bytes）")
         return stdout
 
     async def capture_burst_frames(
@@ -344,6 +374,8 @@ class TapoMediaClient:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-threads",
+                "1",
                 "-user_agent",
                 "LibVLC/3.0.20",
                 "-rtsp_transport",
@@ -354,6 +386,7 @@ class TapoMediaClient:
                 "1000000",
                 "-i",
                 url,
+                "-an",
                 "-vf",
                 f"fps={fps_expr},scale='min(1024,iw)':-2",
                 "-frames:v",
@@ -372,84 +405,95 @@ class TapoMediaClient:
                     proc.communicate(), timeout=count * interval_seconds + 15.0
                 )
             except asyncio.TimeoutError:
-                proc.kill()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
-                    pass
+                await terminate_ffmpeg_gracefully(proc, term_timeout=1.5)
                 raise RuntimeError("連續擷取 Tapo 多張畫面逾時")
 
-            frames = [p.read_bytes() for p in sorted(Path(tmp_dir).glob("frame_*.jpg"))]
+            frames = [
+                data
+                for p in sorted(Path(tmp_dir).glob("frame_*.jpg"))
+                if is_valid_jpeg(data := p.read_bytes())
+            ]
             if not frames:
                 err = stderr.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"FFmpeg 連拍失敗：{err or '無畫面資料'}")
             return frames
 
-    async def record_clip(self, duration_seconds: int = 12, stream: str = "stream1") -> Path:
+    async def record_clip(
+        self,
+        duration_seconds: int = 12,
+        stream: str = "stream1",
+        *,
+        allow_stream2_fallback: bool = True,
+    ) -> Path:
         now = datetime.now(self.tz)
         day_dir = self.clips_dir / now.strftime("%Y-%m-%d")
         day_dir.mkdir(parents=True, exist_ok=True)
         cam_prefix = f"{self.camera.key}_" if self.camera is not None else ""
         out_path = day_dir / f"pet_{cam_prefix}{now.strftime('%H%M%S')}.mp4"
-        url = self.rtsp_url(stream)
 
-        # 視訊直接 -c:v copy 零轉碼（幾乎不吃 TS-131P CPU），音訊轉 AAC 確保 iPhone 原生可播
-        cmd_with_audio = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-user_agent",
-            "LibVLC/3.0.20",
-            "-rtsp_transport",
-            "tcp",
-            "-i",
-            url,
-            "-t",
-            str(duration_seconds),
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
-            "-movflags",
-            "+faststart",
-            str(out_path),
-        ]
-        ok = await self._run_ffmpeg(cmd_with_audio, timeout=duration_seconds + 25.0)
-        if not ok or not out_path.exists() or out_path.stat().st_size < 1024:
-            # 若攝影機音訊軌不相容，安全退回無聲零轉碼模式
-            cmd_video_only = [
+        def _build_cmd(target_stream: str, *, with_audio: bool) -> list[str]:
+            cmd = [
                 "ffmpeg",
                 "-y",
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-threads",
+                "1",
+                "-fflags",
+                "+genpts",
+                "-analyzeduration",
+                "1000000",
+                "-probesize",
+                "1000000",
                 "-user_agent",
                 "LibVLC/3.0.20",
                 "-rtsp_transport",
                 "tcp",
                 "-i",
-                url,
+                self.rtsp_url(target_stream),
                 "-t",
                 str(duration_seconds),
                 "-c:v",
                 "copy",
-                "-an",
-                "-movflags",
-                "+faststart",
-                str(out_path),
             ]
-            ok2 = await self._run_ffmpeg(cmd_video_only, timeout=duration_seconds + 25.0)
-            if not ok2 or not out_path.exists() or out_path.stat().st_size < 1024:
-                raise RuntimeError("FFmpeg 錄製 Tapo 短片失敗")
+            if with_audio:
+                cmd.extend(["-c:a", "aac", "-b:a", "64k"])
+            else:
+                cmd.append("-an")
+            cmd.extend(["-movflags", "+faststart", str(out_path)])
+            return cmd
 
-        self.cleanup_old_clips()
-        return out_path
+        def _is_good_mp4(p: Path) -> bool:
+            return p.exists() and p.stat().st_size >= 4096
 
-    async def _run_ffmpeg(self, cmd: list[str], timeout: float) -> bool:
+        # 視訊直接 -c:v copy 零轉碼（幾乎不吃 TS-131P CPU），音訊轉 AAC 確保 iPhone 原生可播
+        attempts: list[tuple[str, bool]] = [(stream, True), (stream, False)]
+        if allow_stream2_fallback and stream != "stream2":
+            attempts.append(("stream2", False))
+
+        last_err = ""
+        for target_stream, with_audio in attempts:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            ok, err = await self._run_ffmpeg(
+                _build_cmd(target_stream, with_audio=with_audio),
+                timeout=duration_seconds + 20.0,
+            )
+            if ok and _is_good_mp4(out_path):
+                self.cleanup_old_clips()
+                return out_path
+            last_err = err
+
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(f"FFmpeg 錄製 Tapo 短片失敗{f'（{last_err[:100]}）' if last_err else ''}")
+
+    async def _run_ffmpeg(self, cmd: list[str], timeout: float) -> tuple[bool, str]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
@@ -458,16 +502,13 @@ class TapoMediaClient:
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
-            return False
+            await terminate_ffmpeg_gracefully(proc, term_timeout=1.5)
+            return False, "錄製逾時"
         if proc.returncode != 0:
-            logger.warning("FFmpeg 錯誤：%s", stderr.decode("utf-8", errors="replace").strip())
-            return False
-        return True
+            err_msg = stderr.decode("utf-8", errors="replace").strip()
+            logger.warning("FFmpeg 錯誤：%s", err_msg)
+            return False, err_msg
+        return True, ""
 
     def cleanup_old_clips(self) -> int:
         """自動清理超過保留天數的舊錄影，避免 1-bay QNAP TS-131P 硬碟空間爆滿。"""
@@ -1036,6 +1077,7 @@ async def compress_jpeg_for_ai(data: bytes, max_width: int = 512) -> bytes:
     """若參考照較大且環境有 FFmpeg，低耗能壓縮至 <= max_width 寬以加快 Gemini 上傳並避免逾時。"""
     if len(data) <= 55_000:
         return data
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg",
@@ -1060,10 +1102,10 @@ async def compress_jpeg_for_ai(data: bytes, max_width: int = 512) -> bytes:
             stderr=asyncio.subprocess.DEVNULL,
         )
         out, _ = await asyncio.wait_for(proc.communicate(input=data), timeout=10.0)
-        if proc.returncode == 0 and out and len(out) < len(data):
+        if proc.returncode == 0 and is_valid_jpeg(out) and len(out) < len(data):
             return out
     except Exception:
-        pass
+        await terminate_ffmpeg_gracefully(proc, term_timeout=1.0)
     return data
 
 
@@ -1121,6 +1163,7 @@ async def build_daily_highlight(
                 str(seg),
             ]
             ok_seg = False
+            proc = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd_copy,
@@ -1131,7 +1174,7 @@ async def build_daily_highlight(
                 if proc.returncode == 0 and seg.exists() and seg.stat().st_size >= 1024:
                     ok_seg = True
             except Exception:
-                pass
+                await terminate_ffmpeg_gracefully(proc, term_timeout=1.0)
             if not ok_seg:
                 cmd_reencode = [
                     "ffmpeg",
@@ -1158,17 +1201,18 @@ async def build_daily_highlight(
                     "-an",
                     str(seg),
                 ]
+                proc2 = None
                 try:
-                    proc = await asyncio.create_subprocess_exec(
+                    proc2 = await asyncio.create_subprocess_exec(
                         *cmd_reencode,
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
-                    await asyncio.wait_for(proc.communicate(), timeout=45.0)
-                    if proc.returncode == 0 and seg.exists() and seg.stat().st_size >= 1024:
+                    await asyncio.wait_for(proc2.communicate(), timeout=45.0)
+                    if proc2.returncode == 0 and seg.exists() and seg.stat().st_size >= 1024:
                         ok_seg = True
                 except Exception:
-                    pass
+                    await terminate_ffmpeg_gracefully(proc2, term_timeout=1.0)
             if ok_seg:
                 seg_files.append(seg)
 
@@ -1204,17 +1248,18 @@ async def build_daily_highlight(
             "+faststart",
             str(out_path),
         ]
+        proc_c = None
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc_c = await asyncio.create_subprocess_exec(
                 *cmd_concat,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.communicate(), timeout=30.0)
-            if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size >= 2048:
+            await asyncio.wait_for(proc_c.communicate(), timeout=30.0)
+            if proc_c.returncode == 0 and out_path.exists() and out_path.stat().st_size >= 2048:
                 return out_path, len(seg_files)
         except Exception:
-            pass
+            await terminate_ffmpeg_gracefully(proc_c, term_timeout=1.0)
     return None, 0
 
 

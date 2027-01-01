@@ -9,13 +9,15 @@ import io
 import logging
 import os
 import re
+import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Coroutine
+from typing import Any, AsyncIterator, Callable, Coroutine
 
 from telegram import (
     BotCommand,
@@ -53,8 +55,10 @@ from app.media import (
     build_daily_highlight,
     compress_jpeg_for_ai,
     evaluate_pet_only_filter,
+    is_valid_jpeg,
     parse_ffmpeg_rms_db,
     scan_lan_tapo_cameras,
+    terminate_ffmpeg_gracefully,
 )
 from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion_with_ratio
 from app.presence import PetPresenceTracker
@@ -84,7 +88,7 @@ def _is_valid_ipv4(ip: str) -> bool:
 
 @dataclass
 class _CameraRuntime:
-    """單台 Tapo 攝影機的獨立執行狀態、連線鎖與背景監控行程。"""
+    """單台 Tapo 攝影機的獨立執行狀態、統一 RTSP 連線仲裁鎖、即時影格快取與背景監控行程。"""
 
     entry: CameraEntry
     media: TapoMediaClient
@@ -92,7 +96,7 @@ class _CameraRuntime:
     monitor_task: asyncio.Task[None] | None = None
     monitor_proc: asyncio.subprocess.Process | None = None
     monitor_resume_event: asyncio.Event = field(default_factory=asyncio.Event)
-    snapshot_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    rtsp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     recording_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     stream_connected: bool = False
     frames_received: int = 0
@@ -103,6 +107,10 @@ class _CameraRuntime:
     last_check_ts: float = 0.0
     analyzing: bool = False
     last_event_summary: str = "尚無動態觸發"
+    latest_jpeg: bytes = b""
+    latest_jpeg_ts: float = 0.0
+    recent_jpegs: deque[tuple[float, bytes]] = field(default_factory=lambda: deque(maxlen=4))
+    live_jpeg_unsupported: bool = False
     audio_unsupported: bool = False
     last_audio_db: float = -90.0
     peak_audio_db: float = -90.0
@@ -165,6 +173,8 @@ class LitePetMonitorBot:
         self._daily_task: asyncio.Task[None] | None = None
         self._checkin_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._ffmpeg_sem: asyncio.Semaphore | None = None
+        self._ffmpeg_sem_loop: asyncio.AbstractEventLoop | None = None
         self._started_ts = time.time()
         self._muted_until = 0.0
         self._last_checkin_ts = time.time()
@@ -506,27 +516,11 @@ class LitePetMonitorBot:
             f"🎬 <b>今日毛孩精華縮時短片（{d_str}）</b>\n"
             f"精選今日 <b>{clip_count}</b> 段精彩瞬間自動剪輯完成 🐾"
         )
-        raw = hl_path.read_bytes()
-        for cid in recipients:
-            for attempt in range(2):
-                buf = io.BytesIO(raw)
-                buf.name = hl_path.name
-                try:
-                    await self._app.bot.send_video(
-                        chat_id=cid,
-                        video=buf,
-                        caption=caption,
-                        parse_mode=ParseMode.HTML,
-                        supports_streaming=True,
-                        write_timeout=90.0,
-                        read_timeout=60.0,
-                    )
-                    break
-                except Exception:
-                    if attempt == 0:
-                        await asyncio.sleep(1.5)
-                    else:
-                        logger.exception("傳送每日精華短片至 chat_id=%s 失敗", cid)
+        await self._send_video_safe(
+            recipients=recipients,
+            video_path=hl_path,
+            caption=caption,
+        )
         return True
 
     def _default_subnet_prefix(self) -> str:
@@ -631,70 +625,187 @@ class LitePetMonitorBot:
     def is_muted(self) -> bool:
         return time.time() < self._muted_until
 
-    async def _capture_snapshot_resilient(self, cam_key: str | None = None) -> bytes:
-        """高可靠極速截圖：已連線鏡頭略過多餘 RTSP 探測直抓；若 Tapo 2 連線額滿，溫和讓出該台背景串流槽位再重試。"""
-        cam = self._get_cam(cam_key) or self._primary_cam()
-        async with cam.snapshot_lock:
-            if cam.stream_connected:
-                ok_probe = True
-                probe_err = ""
-                rtsp_code = 200
-            else:
-                ok_probe, probe_err, rtsp_code = await cam.media.probe_rtsp_status(
-                    "stream1", timeout=1.5
-                )
-                if not ok_probe and rtsp_code not in {453, 503}:
-                    raise RuntimeError(probe_err)
+    def _get_ffmpeg_sem(self) -> asyncio.Semaphore:
+        """限制同時執行的重度按需 FFmpeg 行程上限（2 個），避免 ARMv7 256MB 容器記憶體不足。"""
+        loop = asyncio.get_running_loop()
+        if self._ffmpeg_sem is None or self._ffmpeg_sem_loop is not loop:
+            self._ffmpeg_sem = asyncio.Semaphore(2)
+            self._ffmpeg_sem_loop = loop
+        return self._ffmpeg_sem
 
-            if ok_probe:
+    @asynccontextmanager
+    async def _yield_monitor_stream(self, cam: _CameraRuntime) -> AsyncIterator[None]:
+        """溫和暫停單台攝影機背景監控並發送 RTSP TEARDOWN，確保 Tapo C200 釋放連線槽位後再執行按需擷取/錄影。"""
+        cam.monitor_resume_event.clear()
+        try:
+            proc = cam.monitor_proc
+            if proc is not None and proc.returncode is None:
+                await terminate_ffmpeg_gracefully(proc, term_timeout=2.0)
+            await asyncio.sleep(1.5)
+            yield
+        finally:
+            cam.monitor_resume_event.set()
+
+    def _get_fresh_cached_jpeg(self, cam: _CameraRuntime, max_age: float) -> bytes | None:
+        if (
+            cam.latest_jpeg
+            and (time.time() - cam.latest_jpeg_ts) <= max_age
+            and is_valid_jpeg(cam.latest_jpeg)
+        ):
+            return cam.latest_jpeg
+        return None
+
+    async def _capture_snapshot_resilient(
+        self,
+        cam_key: str | None = None,
+        *,
+        prefer_fast: bool = False,
+        max_cache_age: float = 6.0,
+    ) -> bytes:
+        """四層防錯統一截圖引擎：
+        0. prefer_fast=True 且有 6 秒內即時快取 -> 0.01 秒免開新 RTSP 直接回傳。
+        1. 統一 rtsp_lock 下直抓 stream1 HD。
+        2. 溫和讓出該台背景監控（SIGTERM RTSP TEARDOWN）-> 抓 stream1 HD。
+        3. 讓出狀態下改抓 stream2。
+        4. 若所有即時連線皆滿（例如同時開著 Tapo App），安全回傳 30 秒內有效快取畫面。
+        """
+        cam = self._get_cam(cam_key) or self._primary_cam()
+        if prefer_fast:
+            cached = self._get_fresh_cached_jpeg(cam, max_cache_age)
+            if cached is not None:
+                return cached
+
+        async with cam.rtsp_lock:
+            if prefer_fast:
+                cached = self._get_fresh_cached_jpeg(cam, max_cache_age)
+                if cached is not None:
+                    return cached
+
+            async with self._get_ffmpeg_sem():
+                if cam.stream_connected:
+                    ok_probe = True
+                    probe_err = ""
+                    rtsp_code = 200
+                else:
+                    ok_probe, probe_err, rtsp_code = await cam.media.probe_rtsp_status(
+                        "stream1", timeout=1.5
+                    )
+                    if not ok_probe and rtsp_code not in {453, 503}:
+                        fallback_cached = self._get_fresh_cached_jpeg(cam, 30.0)
+                        if fallback_cached is not None:
+                            return fallback_cached
+                        raise RuntimeError(probe_err)
+
+                if ok_probe:
+                    try:
+                        img = await cam.media.capture_snapshot("stream1", timeout=10.0)
+                        cam.latest_jpeg = img
+                        cam.latest_jpeg_ts = time.time()
+                        return img
+                    except Exception as first_exc:
+                        err_str = str(first_exc)
+                        if "401" in err_str or "404" in err_str:
+                            raise
+                        logger.warning(
+                            "[%s] stream1 直抓失敗（%s），改為溫和讓出該台背景串流槽位再重試...",
+                            cam.entry.name,
+                            first_exc,
+                        )
+
+                async with self._yield_monitor_stream(cam):
+                    try:
+                        img = await cam.media.capture_snapshot("stream1", timeout=12.0)
+                        cam.latest_jpeg = img
+                        cam.latest_jpeg_ts = time.time()
+                        return img
+                    except Exception as second_exc:
+                        logger.warning(
+                            "[%s] 讓出連線後 stream1 仍失敗（%s），改抓 stream2...",
+                            cam.entry.name,
+                            second_exc,
+                        )
+                        try:
+                            img = await cam.media.capture_snapshot("stream2", timeout=10.0)
+                            cam.latest_jpeg = img
+                            cam.latest_jpeg_ts = time.time()
+                            return img
+                        except Exception as third_exc:
+                            fallback_cached = self._get_fresh_cached_jpeg(cam, 30.0)
+                            if fallback_cached is not None:
+                                logger.warning(
+                                    "[%s] stream2 亦逾時（%s），自動回傳 30 秒內快取畫面。",
+                                    cam.entry.name,
+                                    third_exc,
+                                )
+                                return fallback_cached
+                            raise
+
+    async def _capture_burst_resilient(
+        self,
+        cam_key: str,
+        *,
+        count: int = 3,
+        interval_seconds: float = 1.5,
+    ) -> list[bytes]:
+        """優先零連線重用背景即時影格環形緩衝（0.01 秒），不足時才在統一 rtsp_lock 下安全連拍。"""
+        cam = self._get_cam(cam_key) or self._primary_cam()
+        now = time.time()
+        fresh_ring = [
+            data
+            for ts, data in list(cam.recent_jpegs)
+            if (now - ts) <= 10.0 and is_valid_jpeg(data)
+        ]
+        if len(fresh_ring) >= 2:
+            return fresh_ring[-count:]
+
+        async with cam.rtsp_lock:
+            async with self._get_ffmpeg_sem():
                 try:
-                    return await cam.media.capture_snapshot("stream1", timeout=12.0)
+                    frames = await cam.media.capture_burst_frames(
+                        count=count, interval_seconds=interval_seconds, stream="stream1"
+                    )
+                    cam.latest_jpeg = frames[-1]
+                    cam.latest_jpeg_ts = time.time()
+                    return frames
+                except Exception as exc:
+                    logger.warning("[%s] stream1 連拍失敗（%s），改用單張高可靠截圖...", cam.entry.name, exc)
+        return [await self._capture_snapshot_resilient(cam_key, prefer_fast=True)]
+
+    async def _record_clip_resilient(
+        self,
+        cam_key: str,
+        duration_seconds: int,
+    ) -> Path:
+        """統一 RTSP 仲裁錄影：先直錄 stream1，若連線槽滿自動讓出監控並支援 stream2 備援。"""
+        cam = self._get_cam(cam_key) or self._primary_cam()
+        async with cam.rtsp_lock:
+            async with self._get_ffmpeg_sem():
+                try:
+                    return await cam.media.record_clip(
+                        duration_seconds,
+                        stream="stream1",
+                        allow_stream2_fallback=False,
+                    )
                 except Exception as first_exc:
-                    err_str = str(first_exc)
-                    # 若明確是驗證失敗（401）或找不到路徑（404），不需浪費時間重試
-                    if "401" in err_str or "404" in err_str:
-                        raise
                     logger.warning(
-                        "[%s] stream1 即時截圖失敗（%s），暫時讓出該台背景監控連線並重試...",
+                        "[%s] stream1 直錄失敗（%s），改為溫和讓出監控槽位並啟用 stream2 備援重錄...",
                         cam.entry.name,
                         first_exc,
                     )
-
-            # 只暫停此攝影機的背景 stream2 監控，完全不影響其他攝影機
-            cam.monitor_resume_event.clear()
-            try:
-                proc = cam.monitor_proc
-                if proc is not None and proc.returncode is None:
-                    # 先送 SIGTERM 讓 FFmpeg 正常發 RTSP TEARDOWN 釋放 Tapo 連線槽位
-                    try:
-                        proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except Exception:
-                        if proc.returncode is None:
-                            proc.kill()
-                            try:
-                                await asyncio.wait_for(proc.wait(), timeout=1.5)
-                            except Exception:
-                                pass
-                await asyncio.sleep(2.0)
-                try:
-                    return await cam.media.capture_snapshot("stream1", timeout=14.0)
-                except Exception as second_exc:
-                    logger.warning(
-                        "[%s] 讓出連線後 stream1 仍失敗（%s），改抓 stream2...",
-                        cam.entry.name,
-                        second_exc,
+                async with self._yield_monitor_stream(cam):
+                    return await cam.media.record_clip(
+                        duration_seconds,
+                        stream="stream1",
+                        allow_stream2_fallback=True,
                     )
-                    return await cam.media.capture_snapshot("stream2", timeout=12.0)
-            finally:
-                cam.monitor_resume_event.set()
 
     # ------------------------------------------------------------------
-    # 背景 1-FPS 極輕量 FFmpeg 串流動態偵測迴圈（每台攝影機獨立一條）
+    # 背景 1-FPS 極輕量 FFmpeg 串流動態偵測迴圈（每台攝影機獨立一條＋即時 JPEG 快取）
     # ------------------------------------------------------------------
 
     async def _motion_monitor_loop(self, cam_key: str) -> None:
         retry_delay = 5.0
+        live_jpg_path = Path(tempfile.gettempdir()) / f"tapo_live_{cam_key}.jpg"
         while cam_key in self._cams:
             cam = self._cams[cam_key]
             await cam.monitor_resume_event.wait()
@@ -703,10 +814,13 @@ class LitePetMonitorBot:
             stream_url = cam.media.rtsp_url("stream2")
             proc: asyncio.subprocess.Process | None = None
             got_any_frame = False
+            use_live_cache = not cam.live_jpeg_unsupported
+            last_jpg_mtime = 0.0
             try:
-                # 維持 100% 穩定的純影像單連線（-an 略過音軌解碼，零風險不卡住 Tapo C200 RTSP）
+                # 單一 RTSP 連線同時產出：1-FPS 灰階動態偵測 + 0.5-FPS 彩色即時快取（失敗自動 1 秒退回純灰階）
                 cmd = [
                     "ffmpeg",
+                    "-y",
                     "-hide_banner",
                     "-loglevel",
                     "error",
@@ -724,15 +838,49 @@ class LitePetMonitorBot:
                     "tcp",
                     "-i",
                     stream_url,
-                    "-an",
-                    "-vf",
-                    f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "gray",
-                    "pipe:1",
                 ]
+                if use_live_cache:
+                    cmd.extend(
+                        [
+                            "-map",
+                            "0:v:0",
+                            "-an",
+                            "-vf",
+                            f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "gray",
+                            "pipe:1",
+                            "-map",
+                            "0:v:0",
+                            "-an",
+                            "-vf",
+                            "fps=0.5",
+                            "-f",
+                            "image2",
+                            "-vcodec",
+                            "mjpeg",
+                            "-q:v",
+                            "5",
+                            "-update",
+                            "1",
+                            str(live_jpg_path),
+                        ]
+                    )
+                else:
+                    cmd.extend(
+                        [
+                            "-an",
+                            "-vf",
+                            f"fps=1,scale={FRAME_WIDTH}:{FRAME_HEIGHT}",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "gray",
+                            "pipe:1",
+                        ]
+                    )
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
@@ -756,14 +904,33 @@ class LitePetMonitorBot:
                     self._frames_received += 1
                     self._last_frame_ts = now_ts
 
+                    if use_live_cache:
+                        try:
+                            if live_jpg_path.exists():
+                                st = live_jpg_path.stat()
+                                if st.st_mtime > last_jpg_mtime and st.st_size >= 2048:
+                                    raw_jpg = live_jpg_path.read_bytes()
+                                    if is_valid_jpeg(raw_jpg):
+                                        last_jpg_mtime = st.st_mtime
+                                        cam.latest_jpeg = raw_jpg
+                                        cam.latest_jpeg_ts = now_ts
+                                        if (
+                                            not cam.recent_jpegs
+                                            or (now_ts - cam.recent_jpegs[-1][0]) >= 1.4
+                                        ):
+                                            cam.recent_jpegs.append((now_ts, raw_jpg))
+                        except OSError:
+                            pass
+
                     if not got_any_frame:
                         got_any_frame = True
                         retry_delay = 5.0
                         cam.stream_connected = True
                         logger.info(
-                            "[%s] 已連上 Tapo 子串流 (%s)，開始 1-FPS 輕量寵物動態偵測。",
+                            "[%s] 已連上 Tapo 子串流 (%s)，開始 1-FPS 輕量寵物動態偵測%s。",
                             cam.entry.name,
                             cam.media.current_ip,
+                            "（含即時影格快取）" if use_live_cache else "",
                         )
                         if cam.offline_alerted:
                             cam.offline_alerted = False
@@ -811,13 +978,7 @@ class LitePetMonitorBot:
                                 )
                     prev_frame = frame
             except asyncio.CancelledError:
-                if proc and proc.returncode is None:
-                    try:
-                        proc.terminate()
-                        await asyncio.wait_for(proc.wait(), timeout=1.5)
-                    except Exception:
-                        if proc.returncode is None:
-                            proc.kill()
+                await terminate_ffmpeg_gracefully(proc, term_timeout=1.5)
                 raise
             except Exception as exc:
                 logger.warning("[%s] Tapo 串流監控發生異常：%s", cam.entry.name, exc)
@@ -826,14 +987,7 @@ class LitePetMonitorBot:
                 if cam.monitor_proc is proc:
                     cam.monitor_proc = None
                 if proc is not None:
-                    if proc.returncode is None:
-                        # 一律先送 SIGTERM 讓 FFmpeg 送出 RTSP TEARDOWN，避免佔死 Tapo C200 連線槽位
-                        try:
-                            proc.terminate()
-                            await asyncio.wait_for(proc.wait(), timeout=1.5)
-                        except Exception:
-                            if proc.returncode is None:
-                                proc.kill()
+                    await terminate_ffmpeg_gracefully(proc, term_timeout=1.5)
                     err_text = ""
                     paused_intentionally = not cam.monitor_resume_event.is_set()
                     if (
@@ -842,27 +996,32 @@ class LitePetMonitorBot:
                         and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
                     ):
                         try:
-                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=1.5)
+                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
                             err_text = err_bytes.decode("utf-8", errors="replace").strip()
                         except Exception:
                             pass
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except Exception:
-                        pass
                     if (
                         not got_any_frame
                         and not paused_intentionally
                         and cam_key in self._cams
                         and not asyncio.current_task().cancelled()  # type: ignore[union-attr]
                     ):
-                        retry_delay = min(60.0, retry_delay * 2.0)
-                        logger.warning(
-                            "[%s] Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
-                            cam.entry.name,
-                            err_text or "無資料",
-                            retry_delay,
-                        )
+                        if use_live_cache:
+                            cam.live_jpeg_unsupported = True
+                            retry_delay = 1.0
+                            logger.warning(
+                                "[%s] 即時快取雙輸出啟動失敗（%s），1 秒後自動退回純灰階穩定模式。",
+                                cam.entry.name,
+                                err_text or "無資料",
+                            )
+                        else:
+                            retry_delay = min(60.0, retry_delay * 2.0)
+                            logger.warning(
+                                "[%s] Tapo 串流尚未取得畫面（%s），%.0f 秒後重試。",
+                                cam.entry.name,
+                                err_text or "無資料",
+                                retry_delay,
+                            )
 
             if cam_key not in self._cams:
                 break
@@ -1055,15 +1214,10 @@ class LitePetMonitorBot:
 
         try:
             if self.analyzer.enabled and self.cfg.burst_analysis_enabled:
-                try:
-                    frames = await cam.media.capture_burst_frames(count=3, interval_seconds=1.5)
-                    image_bytes = frames[len(frames) // 2]
-                except Exception as burst_exc:
-                    logger.warning("[%s] 3 連拍失敗，改用高可靠單張即時截圖：%s", cam_name, burst_exc)
-                    image_bytes = await self._capture_snapshot_resilient(cam_key)
-                    frames = [image_bytes]
+                frames = await self._capture_burst_resilient(cam_key, count=3, interval_seconds=1.5)
+                image_bytes = frames[len(frames) // 2]
             else:
-                image_bytes = await self._capture_snapshot_resilient(cam_key)
+                image_bytes = await self._capture_snapshot_resilient(cam_key, prefer_fast=True)
                 frames = [image_bytes]
         except Exception as exc:
             self._skipped_count += 1
@@ -1260,7 +1414,9 @@ class LitePetMonitorBot:
             return
         async with cam.recording_lock:
             try:
-                clip_path = await cam.media.record_clip(self.cfg.clip_duration_seconds)
+                clip_path = await self._record_clip_resilient(
+                    cam.entry.key, self.cfg.clip_duration_seconds
+                )
             except Exception as exc:
                 logger.warning("[%s] 錄製短片失敗：%s", cam.entry.name, exc)
                 if target_chat_id:
@@ -1273,7 +1429,6 @@ class LitePetMonitorBot:
             if event_id:
                 self.storage.update_clip_path(event_id, str(clip_path))
 
-            size = clip_path.stat().st_size
             recipients = [target_chat_id] if target_chat_id else list(self.cfg.allowed_chat_ids)
             label_text = zone_hint or cam.entry.name
             zone_label = f"（{html.escape(label_text)}）" if label_text else ""
@@ -1281,36 +1436,11 @@ class LitePetMonitorBot:
                 f"🎬 <b>{html.escape(pet_type)}短片</b>{zone_label}\n"
                 f"⏱ 長度：{self.cfg.clip_duration_seconds} 秒　💾 已存於 NAS：<code>{html.escape(clip_path.name)}</code>"
             )
-            if size > MAX_TELEGRAM_VIDEO_BYTES:
-                for cid in recipients:
-                    await self._app.bot.send_message(
-                        chat_id=cid,
-                        text=f"{caption}\n⚠️ 檔案超過 Telegram 50 MB 上限，請用 iPhone Qfile Pro 觀看。",
-                        parse_mode=ParseMode.HTML,
-                    )
-                return
-
-            clip_bytes = clip_path.read_bytes()
-            for cid in recipients:
-                for attempt in range(2):
-                    buf = io.BytesIO(clip_bytes)
-                    buf.name = clip_path.name
-                    try:
-                        await self._app.bot.send_video(
-                            chat_id=cid,
-                            video=buf,
-                            caption=caption,
-                            parse_mode=ParseMode.HTML,
-                            supports_streaming=True,
-                            write_timeout=90.0,
-                            read_timeout=60.0,
-                        )
-                        break
-                    except Exception:
-                        if attempt == 0:
-                            await asyncio.sleep(1.5)
-                        else:
-                            logger.exception("傳送短片至 chat_id=%s 失敗", cid)
+            await self._send_video_safe(
+                recipients=recipients,
+                video_path=clip_path,
+                caption=caption,
+            )
 
     async def _daily_report_loop(self) -> None:
         while True:
@@ -1426,7 +1556,7 @@ class LitePetMonitorBot:
                 had_error = True
                 break
             try:
-                img = await self._capture_snapshot_resilient(cam.entry.key)
+                img = await self._capture_snapshot_resilient(cam.entry.key, prefer_fast=True)
             except Exception as exc:
                 had_error = True
                 logger.warning("[%s] 定時巡檢截圖失敗：%s", cam.entry.name, exc)
@@ -1603,7 +1733,8 @@ class LitePetMonitorBot:
         ) -> tuple[_CameraRuntime, bytes | None, Any, str, str]:
             try:
                 img = await asyncio.wait_for(
-                    self._capture_snapshot_resilient(cam.entry.key), timeout=42.0
+                    self._capture_snapshot_resilient(cam.entry.key, prefer_fast=True),
+                    timeout=42.0,
                 )
             except Exception as exc:
                 return (
@@ -1824,6 +1955,55 @@ class LitePetMonitorBot:
         if last_exc is not None:
             raise last_exc
 
+    async def _send_video_safe(
+        self,
+        *,
+        recipients: list[int],
+        video_path: Path,
+        caption: str,
+        parse_mode: str | None = ParseMode.HTML,
+    ) -> None:
+        """統一高可靠影片傳送：驗證檔案大小、90 秒上傳逾時與自動重試。"""
+        if self._app is None or not video_path.exists():
+            return
+        size = video_path.stat().st_size
+        if size < 2048:
+            logger.warning("略過傳送無效短片 %s（%d bytes）", video_path.name, size)
+            return
+        if size > MAX_TELEGRAM_VIDEO_BYTES:
+            for cid in recipients:
+                try:
+                    await self._app.bot.send_message(
+                        chat_id=cid,
+                        text=f"{caption}\n⚠️ 檔案超過 Telegram 50 MB 上限，請用 iPhone Qfile Pro 觀看。",
+                        parse_mode=parse_mode,
+                    )
+                except Exception:
+                    pass
+            return
+
+        clip_bytes = video_path.read_bytes()
+        for cid in recipients:
+            for attempt in range(2):
+                buf = io.BytesIO(clip_bytes)
+                buf.name = video_path.name
+                try:
+                    await self._app.bot.send_video(
+                        chat_id=cid,
+                        video=buf,
+                        caption=caption,
+                        parse_mode=parse_mode,
+                        supports_streaming=True,
+                        write_timeout=90.0,
+                        read_timeout=60.0,
+                    )
+                    break
+                except Exception:
+                    if attempt == 0:
+                        await asyncio.sleep(1.5)
+                    else:
+                        logger.exception("傳送短片 %s 至 chat_id=%s 失敗", video_path.name, cid)
+
     async def _run_ptz_find_pets(self, chat_id: int) -> None:
         if self._app is None:
             return
@@ -1857,7 +2037,11 @@ class LitePetMonitorBot:
                 angle_label = f"{cam.entry.name}・{angle_short}"
                 try:
                     img = await asyncio.wait_for(
-                        self._capture_snapshot_resilient(cam.entry.key), timeout=18.0
+                        self._capture_snapshot_resilient(
+                            cam.entry.key,
+                            prefer_fast=(angle_short == "正前方"),
+                        ),
+                        timeout=30.0,
                     )
                 except Exception as exc:
                     logger.warning("找狗掃描 [%s] 截圖失敗：%s", angle_label, exc)
@@ -1869,6 +2053,7 @@ class LitePetMonitorBot:
                     zone_hint=f"主動掃描找狗狗（目前角度：{angle_label}）",
                     pet_profiles=self.cfg.pet_profiles,
                     pet_ref_images=self._load_pet_ref_images(),
+                    fast_mode=True,
                 )
                 if vision is None:
                     return False
@@ -2560,14 +2745,10 @@ class LitePetMonitorBot:
             )
             return
         p = Path(latest.clip_path)
-        buf = io.BytesIO(p.read_bytes())
-        buf.name = p.name
-        await self._app.bot.send_video(  # type: ignore[union-attr]
-            chat_id=chat_id,
-            video=buf,
+        await self._send_video_safe(
+            recipients=[chat_id],
+            video_path=p,
             caption=f"🎬 最近一次短片：<code>{html.escape(p.name)}</code>",
-            parse_mode=ParseMode.HTML,
-            supports_streaming=True,
         )
 
     @_authorized_only
@@ -3452,11 +3633,16 @@ class LitePetMonitorBot:
         now_ts = time.time()
         cam_status_lines: list[str] = []
         for key, cam in self._cams.items():
+            cache_note = ""
+            if cam.latest_jpeg and cam.latest_jpeg_ts > 0:
+                c_age = max(0, int(now_ts - cam.latest_jpeg_ts))
+                if c_age <= 30:
+                    cache_note = f"・⚡快取{c_age}s"
             if cam.stream_connected and cam.last_frame_ts > 0:
                 age = max(0, int(now_ts - cam.last_frame_ts))
-                s_str = f"🟢 作動中（{cam.frames_received:,} 幀，{age}秒前，變動 {cam.last_motion_ratio * 100:.1f}%）"
+                s_str = f"🟢 作動中（{cam.frames_received:,} 幀，{age}秒前，變動 {cam.last_motion_ratio * 100:.1f}%{cache_note}）"
             elif cam.stream_connected:
-                s_str = "🟢 連線正常"
+                s_str = f"🟢 連線正常{cache_note}"
             else:
                 s_str = "🟡 連線中 / 重連中"
             cam_status_lines.append(
@@ -3517,7 +3703,7 @@ class LitePetMonitorBot:
             return
         for cam in list(self._cams.values()):
             try:
-                img = await self._capture_snapshot_resilient(cam.entry.key)
+                img = await self._capture_snapshot_resilient(cam.entry.key, prefer_fast=True)
             except Exception as exc:
                 await self._app.bot.send_message(
                     chat_id=chat_id,
@@ -3533,6 +3719,7 @@ class LitePetMonitorBot:
                     zone_hint=f"【{cam.entry.name}】手動即時測試",
                     pet_profiles=self.cfg.pet_profiles,
                     pet_ref_images=self._load_pet_ref_images(),
+                    fast_mode=True,
                 )
 
             accepted, reject_reason = evaluate_pet_only_filter(
@@ -3630,14 +3817,10 @@ class LitePetMonitorBot:
                 await self._app.bot.send_message(chat_id=cid, text="📭 目前還沒有已存的短片，點「🎥 立即錄新短片」即可現拍一段！")  # type: ignore[union-attr]
             else:
                 p = Path(latest.clip_path)
-                buf = io.BytesIO(p.read_bytes())
-                buf.name = p.name
-                await self._app.bot.send_video(  # type: ignore[union-attr]
-                    chat_id=cid,
-                    video=buf,
+                await self._send_video_safe(
+                    recipients=[cid],
+                    video_path=p,
                     caption=f"🎬 最近一次短片：<code>{html.escape(p.name)}</code>",
-                    parse_mode=ParseMode.HTML,
-                    supports_streaming=True,
                 )
         elif data == "today":
             await q.answer()

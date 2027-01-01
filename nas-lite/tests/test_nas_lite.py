@@ -736,9 +736,55 @@ class TestNasLite(unittest.TestCase):
             self.assertIsNone(bg_res)
             self.assertEqual(fake_client_all429.post.await_count, calls_before)
 
+    def test_media_jpeg_validation_and_graceful_teardown(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from app.media import is_valid_jpeg, terminate_ffmpeg_gracefully
+
+        good_jpg = b"\xff\xd8" + (b"\x00" * 3000) + b"\xff\xd9"
+        truncated_jpg = b"\xff\xd8" + (b"\x00" * 3000)
+        tiny_jpg = b"\xff\xd8\xff\xd9"
+        self.assertTrue(is_valid_jpeg(good_jpg))
+        self.assertFalse(is_valid_jpeg(truncated_jpg))
+        self.assertFalse(is_valid_jpeg(tiny_jpg))
+        self.assertFalse(is_valid_jpeg(b""))
+
+        # 正常 SIGTERM 即退出 -> 不可呼叫 SIGKILL
+        proc_clean = MagicMock()
+        proc_clean.returncode = None
+        proc_clean.terminate = MagicMock()
+        proc_clean.kill = MagicMock()
+
+        async def _finish_on_wait():
+            proc_clean.returncode = 0
+            return 0
+
+        proc_clean.wait = AsyncMock(side_effect=_finish_on_wait)
+        asyncio.run(terminate_ffmpeg_gracefully(proc_clean, term_timeout=1.0))
+        proc_clean.terminate.assert_called_once()
+        proc_clean.kill.assert_not_called()
+
+        # SIGTERM 逾時卡住 -> 才升級 SIGKILL
+        proc_stuck = MagicMock()
+        proc_stuck.returncode = None
+        proc_stuck.terminate = MagicMock()
+        proc_stuck.kill = MagicMock()
+
+        async def _hang_then_exit():
+            if not proc_stuck.kill.called:
+                await asyncio.sleep(5.0)
+            proc_stuck.returncode = -9
+            return -9
+
+        proc_stuck.wait = AsyncMock(side_effect=_hang_then_exit)
+        asyncio.run(terminate_ffmpeg_gracefully(proc_stuck, term_timeout=0.05))
+        proc_stuck.terminate.assert_called_once()
+        proc_stuck.kill.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 
