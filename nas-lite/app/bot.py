@@ -314,17 +314,26 @@ class LitePetMonitorBot:
         else:
             limit_line = "<b>♾️ 不設上限</b>（⚠️ 若綁付費請留意帳單）"
 
+        cam_cnt = max(1, len(self._cams))
+        checkin_min = int(self.cfg.checkin_interval_minutes)
+        if checkin_min > 0:
+            checkin_calls_day = int((1440 / checkin_min) * cam_cnt)
+            checkin_note = f"每 <b>{checkin_min} 分鐘</b>（{cam_cnt} 台鏡頭每天純巡檢約 <b>{checkin_calls_day} 次</b>）"
+        else:
+            checkin_note = "⚪ 關閉（每天純巡檢 0 次，僅動態觸發才叫 AI）"
+
         burst_note = "🎞️ 3連拍（耗約 2.5 倍額度）" if self.cfg.burst_analysis_enabled else "📸 單張（最省額度）"
         text = (
             "💰 <b>每日 AI 呼叫上限防爆鎖（帳單／額度保護）</b>\n"
             f"• 目前模型：<code>{html.escape(cur_model)}</code>（付費約 NT${unit_cost:.2f}/次）\n"
             f"• 今日已呼叫：<b>{used} 次</b>（若綁付費今日預估約 NT${est_today:.1f}）\n"
             f"• 每日背景上限：{limit_line}\n"
-            f"• 畫面模式：{burst_note}\n\n"
-            "💡 達上限後會自動暫停「背景動態／巡檢 AI」到隔天 00:00，並推播一次提醒；"
-            "你手動點「🐾 寵物現況」或「🔍 找狗狗」依然能正常使用。\n"
-            "推薦直接點下方 <b>「一鍵省錢安全組」</b>：改用 <code>2.5 Flash-Lite</code> ＋ 上限 200 次/天 ＋ 單張辨識，"
-            "免費版最省額度，未來若綁卡每月也穩鎖在 <b>NT$60 以內</b>！"
+            f"• 定時巡檢消耗：{checkin_note}\n"
+            f"• 動態冷卻／模式：<b>{self.cfg.cooldown_seconds} 秒</b> ／ {burst_note}\n\n"
+            "💡 若下午就撞到 200 次上限，通常是<b>定時巡檢太密</b>（3 台鏡頭每 10 分鐘巡檢一天就要 432 次！）。\n"
+            "點下方 <b>「一鍵省錢降頻組」</b> 會自動改為：\n"
+            "<code>2.5 Flash-Lite</code> ＋ <b>60 分鐘巡檢</b>（一天僅 72 次）＋ <b>60 秒冷卻</b> ＋ <b>單張</b> ＋ <b>上限 200 次</b>，"
+            "整天 24H 夠用又不爆額度（綁卡月封頂約 <b>NT$60</b>）！"
         )
 
         def _cap_btn(val: int, label: str) -> InlineKeyboardButton:
@@ -336,7 +345,7 @@ class LitePetMonitorBot:
         rows = [
             [
                 InlineKeyboardButton(
-                    "💰 一鍵省錢安全組（2.5 Flash-Lite＋上限200＋單張）",
+                    "💰 一鍵省錢降頻組（2.5 Lite＋60分巡檢＋60秒冷卻）",
                     callback_data="cfg:preset_budget_safe",
                 )
             ],
@@ -350,7 +359,10 @@ class LitePetMonitorBot:
                 _cap_btn(0, "♾️ 不設上限"),
             ],
             [
+                InlineKeyboardButton("⏱️ 調整巡檢頻率", callback_data="cfg:menu_checkin"),
                 InlineKeyboardButton("🤖 切換 AI 模型", callback_data="cfg:menu_model"),
+            ],
+            [
                 InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main"),
             ],
         ]
@@ -1334,6 +1346,16 @@ class LitePetMonitorBot:
                     pass
             return
 
+        if self.analyzer.enabled:
+            allowed_budget, budget_reason = self._check_daily_ai_budget(is_background=True)
+            if not allowed_budget:
+                cam.next_motion_check_ts = time.time() + 180.0
+                self._skipped_count += 1
+                msg = f"{now_str} [{cam_name}] ⏭️ {budget_reason}"
+                cam.last_event_summary = msg
+                self._last_event_summary = msg
+                return
+
         try:
             if self.analyzer.enabled and self.cfg.burst_analysis_enabled:
                 frames = await self._capture_burst_resilient(cam_key, count=3, interval_seconds=1.5)
@@ -1665,6 +1687,9 @@ class LitePetMonitorBot:
             return
         if time.time() < self.analyzer.quota_backoff_until:
             return
+        allowed_budget, _ = self._check_daily_ai_budget(is_background=True)
+        if not allowed_budget:
+            return
         cams_to_check = [c for c in self._cams.values() if c.stream_connected] or list(self._cams.values())
         now_ts = time.time()
         all_found_pets: set[str] = set()
@@ -1675,6 +1700,10 @@ class LitePetMonitorBot:
 
         for cam in cams_to_check:
             if time.time() < self.analyzer.quota_backoff_until:
+                had_error = True
+                break
+            allowed_cam, _ = self._check_daily_ai_budget(is_background=True)
+            if not allowed_cam:
                 had_error = True
                 break
             try:
@@ -2506,7 +2535,7 @@ class LitePetMonitorBot:
                 ],
                 [
                     InlineKeyboardButton(
-                        "💰 一鍵省錢安全組（2.5 Flash-Lite＋上限200＋單張）",
+                        "💰 一鍵省錢降頻組（2.5 Lite＋60分巡檢＋60秒冷卻）",
                         callback_data="cfg:preset_budget_safe",
                     )
                 ],
@@ -4438,11 +4467,16 @@ class LitePetMonitorBot:
             self.analyzer.quota_backoff_until = 0.0
             self.cfg.daily_ai_limit = 200
             self.cfg.burst_analysis_enabled = False
+            self.cfg.checkin_interval_minutes = 60
+            self.cfg.out_of_view_alert_minutes = 120
+            self.cfg.checkin_send_periodic_photo = False
+            self.cfg.cooldown_seconds = 60
+            self.cfg.motion_threshold = 0.035
             self.store.save()
             if self.store.get_today_ai_usage(self._today_str()) < 200:
                 self._daily_limit_notified_date = ""
             await q.answer(
-                "💰 已套用省錢安全組：2.5 Flash-Lite ＋ 上限 200 次/天 ＋ 單張辨識（若綁卡月封頂約 NT$60）！",
+                "💰 已套用省錢降頻組：2.5 Flash-Lite ＋ 60分巡檢 ＋ 60秒冷卻 ＋ 單張 ＋ 上限200！",
                 show_alert=True,
             )
             t, kb = self._render_budget_menu()
@@ -4543,16 +4577,47 @@ class LitePetMonitorBot:
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_checkin":
             await q.answer()
-            opts = [("關閉", "0"), ("5分", "5"), ("10分", "10"), ("15分", "15"), ("30分", "30"), ("60分", "60")]
+            cur_ci = int(self.cfg.checkin_interval_minutes)
+            cam_cnt = max(1, len(self._cams))
+            opts = [
+                ("關閉（最省）", 0),
+                ("15分", 15),
+                ("30分", 30),
+                ("60分(1h)", 60),
+                ("120分(2h)", 120),
+                ("180分(3h)", 180),
+            ]
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_checkin:{v}") for lbl, v in opts[:3]],
-                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_checkin:{v}") for lbl, v in opts[3:]],
-                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if cur_ci == v else ''}{lbl}",
+                            callback_data=f"cfg:set_checkin:{v}",
+                        )
+                        for lbl, v in opts[:3]
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if cur_ci == v else ''}{lbl}",
+                            callback_data=f"cfg:set_checkin:{v}",
+                        )
+                        for lbl, v in opts[3:]
+                    ],
+                    [
+                        InlineKeyboardButton("💰 返回防爆上限", callback_data="cfg:menu_budget"),
+                        InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main"),
+                    ],
                 ]
             )
+            cur_calls = int((1440 / cur_ci) * cam_cnt) if cur_ci > 0 else 0
+            cur_desc = f"每 {cur_ci} 分鐘（每日純巡檢約 {cur_calls} 次）" if cur_ci > 0 else "關閉（0 次）"
             await q.edit_message_text(
-                "⏱️ <b>選擇定時在鏡巡檢頻率</b>\n（即使狗狗靜止睡覺也會定時確認是否在鏡頭內）",
+                "⏱️ <b>選擇定時在鏡巡檢頻率</b>\n"
+                f"目前：<b>{cur_desc}</b>（共 {cam_cnt} 台鏡頭）\n\n"
+                f"• 每 <b>60 分</b>：{cam_cnt * 24} 次/天（推薦，留足額度給動態）\n"
+                f"• 每 <b>120 分</b>：{cam_cnt * 12} 次/天（超省）\n"
+                f"• 每 <b>180 分</b>：{cam_cnt * 8} 次/天（極省）\n"
+                "• <b>關閉</b>：0 次/天（完全靠動態偵測＋隨時手動點「🐾 寵物現況」）",
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
             )
@@ -4564,16 +4629,36 @@ class LitePetMonitorBot:
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_oov":
             await q.answer()
-            opts = [("關閉", "0"), ("15分", "15"), ("30分", "30"), ("60分", "60"), ("90分", "90"), ("120分", "120")]
+            cur_oov = int(self.cfg.out_of_view_alert_minutes)
+            opts = [
+                ("關閉", 0),
+                ("30分", 30),
+                ("60分", 60),
+                ("120分(2h)", 120),
+                ("180分(3h)", 180),
+                ("240分(4h)", 240),
+            ]
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_oov:{v}") for lbl, v in opts[:3]],
-                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_oov:{v}") for lbl, v in opts[3:]],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if cur_oov == v else ''}{lbl}",
+                            callback_data=f"cfg:set_oov:{v}",
+                        )
+                        for lbl, v in opts[:3]
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if cur_oov == v else ''}{lbl}",
+                            callback_data=f"cfg:set_oov:{v}",
+                        )
+                        for lbl, v in opts[3:]
+                    ],
                     [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
                 ]
             )
             await q.edit_message_text(
-                "👀 <b>選擇離鏡提醒門檻</b>\n（超過設定時間未出現在鏡頭內即主動提醒你找狗狗）",
+                "👀 <b>選擇離鏡提醒門檻</b>\n（超過設定時間未出現在鏡頭內即主動提醒你找狗狗；建議大於巡檢頻率）",
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
             )
