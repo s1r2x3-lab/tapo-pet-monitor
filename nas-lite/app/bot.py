@@ -66,6 +66,11 @@ from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion_w
 from app.presence import PetPresenceTracker
 from app.storage import LiteEventRecord, LiteEventStorage, classify_behavior_tag
 from app.updater import LiteGitHubUpdater
+try:
+    from app.ghibli_art import get_ghibli_welcome_banner
+except Exception:  # pragma: no cover
+    def get_ghibli_welcome_banner() -> bytes:  # type: ignore[misc]
+        return b""
 
 logger = logging.getLogger(__name__)
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -2562,215 +2567,385 @@ class LitePetMonitorBot:
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
-    # Telegram 設定中心（/settings）
+    # 吉卜力陽光小屋・iPhone 直覺分組設定中心（/settings）
     # ------------------------------------------------------------------
 
-    def _render_settings(self) -> tuple[str, InlineKeyboardMarkup]:
-        c = self.cfg
-        zones_desc = (
-            "、".join(c.zones[k].name if k in c.zones else k for k in sorted(c.watch_zones))
-            if c.watch_zones
-            else "全畫面偵測"
+    def _ghibli_greeting(self) -> str:
+        hour = datetime.now(self.tz).hour
+        if 5 <= hour < 11:
+            return "☀️ 早安"
+        if 11 <= hour < 14:
+            return "🌤️ 午安"
+        if 14 <= hour < 18:
+            return "🍃 午後好"
+        if 18 <= hour < 22:
+            return "🌅 晚安"
+        return "🌙 夜深了"
+
+    async def _send_ghibli_welcome(
+        self,
+        chat_id: int,
+        *,
+        headline: str = "",
+        extra_note: str = "",
+    ) -> None:
+        """發送吉卜力風格陽光小屋插畫歡迎卡，並同步刷新底部 iPhone 3×2 快捷列。"""
+        if self._app is None:
+            return
+        pets_str = " ＆ ".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "毛孩"
+        cams_str = "、".join(c.entry.name for c in self._cams.values())
+        mode_str = "🍃 外出守護中" if self.cfg.presence_mode == "away" else "🏡 在家靜音中"
+        greeting = self._ghibli_greeting()
+        title = headline or f"{greeting}，歡迎回到 <b>陽光毛孩小屋</b> 🏡"
+        lines = [
+            title,
+            "──────────────",
+            f"🐾 守護主角：<b>{html.escape(pets_str)}</b>",
+            f"📷 守望窗口：{len(self._cams)} 處（{html.escape(cams_str)}）",
+            f"🌿 目前模式：{mode_str}",
+        ]
+        if extra_note:
+            lines.append(extra_note)
+        lines.extend(
+            [
+                "",
+                "👇 輕觸下方 <b>6 顆快捷按鈕</b> 就能像用 iPhone App 一樣順手看毛孩、拍畫面、翻日記與調整小屋設定！",
+            ]
         )
-        if self.analyzer.enabled:
-            ai_desc = f"🟢 開啟（只測寵物：{'開' if c.gemini_filter_pets_only else '關'}）"
-        elif c.gemini_filter_pets_only:
-            ai_desc = "⚠️ 未設 Key（已暫停純動態推播，請輸入 /setkey 開啟純寵物偵測）"
-        else:
-            ai_desc = "⚪ 未啟用（輸入 /setkey 開啟）"
-        person_desc = (
-            "🟢 嚴格略過（有人入鏡不拍不錄）"
-            if c.ignore_when_person_present
-            else "🟡 僅濾純人影／人走過（寵物動才通知）"
-        )
-        pets_desc = "、".join(
-            f"{k}（{v}）" for k, v in c.pet_profiles.items()
-        ) if c.pet_profiles else "不限寵物"
-        cams_desc = "、".join(f"{cam.entry.name}({cam.media.current_ip})" for cam in self._cams.values())
-        ref_count = len(self._load_pet_ref_images())
-        pet_total = len(c.pet_profiles)
-        checkin_desc = f"每 <b>{c.checkin_interval_minutes} 分鐘</b>" if c.checkin_interval_minutes > 0 else "⚪ 關閉"
-        oov_desc = f"超過 <b>{c.out_of_view_alert_minutes} 分鐘</b>提醒" if c.out_of_view_alert_minutes > 0 else "⚪ 關閉"
-        mode_desc = (
-            "🚗 <b>外出警戒</b>（全自動動態＋吠叫＋巡檢）"
-            if c.presence_mode == "away"
-            else "🏠 <b>在家模式</b>（靜音省額度，僅保留危險圍籬＆手動查）"
-        )
-        bark_desc = (
-            f"🟢 開啟（{c.bark_db_threshold:.0f} dB / 持續 {c.bark_sustained_seconds} 秒）"
-            if c.bark_detect_enabled
-            else "⚪ 關閉"
-        )
-        danger_labels = [
-            self._cams[k].entry.name for k in sorted(c.danger_cameras) if k in self._cams
-        ] + [c.zones[k].name for k in sorted(c.danger_zones) if k in c.zones]
-        danger_desc = "、".join(danger_labels) if danger_labels else "尚未指定（建議設「陽台」）"
-        offline_desc = f"斷線 {c.offline_alert_minutes} 分鐘通知" if c.offline_alert_minutes > 0 else "⚪ 關閉"
-        used_today = self.store.get_today_ai_usage(self._today_str())
-        unit_cost = estimate_call_cost_ntd(self.analyzer.model)
-        est_today = used_today * unit_cost
-        if c.daily_ai_limit > 0:
-            h_used, h_cap = self._current_hourly_ai_cap()
-            budget_desc = f"<b>{used_today} / {c.daily_ai_limit} 次</b>（本小時配速 {h_used}/{h_cap}｜付費約 NT${est_today:.1f}）"
-        else:
-            budget_desc = f"<b>{used_today} 次 / 無上限</b>（若付費今日約 NT${est_today:.1f}）"
-        budget_btn_lbl = (
-            f"💰 防爆上限（{c.daily_ai_limit}/天）"
-            if c.daily_ai_limit > 0
-            else "💰 防爆上限（無）"
+        caption = "\n".join(lines)
+        banner = get_ghibli_welcome_banner()
+        if banner:
+            try:
+                await self._send_photo_safe(
+                    chat_id=chat_id,
+                    image_bytes=banner,
+                    filename="ghibli_pet_home.jpg",
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._main_icon_keyboard(),
+                )
+                return
+            except Exception:
+                logger.warning("傳送吉卜力歡迎插畫失敗，退回文字歡迎訊息")
+        await self._app.bot.send_message(
+            chat_id=chat_id,
+            text=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._main_icon_keyboard(),
         )
 
+    def _render_clip_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+        rows: list[list[InlineKeyboardButton]] = []
+        if len(self._cams) > 1:
+            for cam in self._cams.values():
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🎥 拍【{cam.entry.name}】{self.cfg.clip_duration_seconds} 秒小短片",
+                            callback_data=f"rec_cam:{cam.entry.key}",
+                        )
+                    ]
+                )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🎥 現拍一段 {self.cfg.clip_duration_seconds} 秒小短片",
+                        callback_data="rec_now",
+                    )
+                ]
+            )
+        rows.append([InlineKeyboardButton("✨ 剪輯今日毛孩精華縮時", callback_data="highlight:now")])
+        rows.append(
+            [
+                InlineKeyboardButton("📂 重看最近一段", callback_data="last_clip"),
+                InlineKeyboardButton("📸 先拍即時照片", callback_data="snap"),
+            ]
+        )
         text = (
-            "⚙️ <b>QNAP TS-131P 寵物監控設定中心</b>\n"
-            "（所有調整皆立即生效並永久保存於 NAS）\n\n"
-            f"• 守護模式：{mode_desc}\n"
-            f"• 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_desc)}）\n"
-            f"• 鎖定辨識目標：{html.escape(pets_desc)}\n"
-            f"• 狗狗專屬參考照：<b>{ref_count}/{pet_total} 隻</b>（上傳正面照大幅提升認狗準確率）\n"
-            f"• AI 辨識模型：<code>{html.escape(self.analyzer.model)}</code>（付費約 NT${unit_cost:.2f}/次）\n"
-            f"• 今日 AI 用量防爆鎖：{budget_desc}\n"
-            f"• 吠叫／哀鳴偵測：{bark_desc}\n"
-            f"• 危險電子圍籬：{html.escape(danger_desc)}\n"
-            f"• 每日精華短片：{'🟢 開啟（隨日報自動剪輯）' if c.daily_highlight_enabled else '⚪ 關閉'}\n"
-            f"• 鏡頭斷線主動告警：{offline_desc}\n"
-            f"• 防拍人保護：{person_desc}\n"
-            f"• 定時在鏡巡檢：{checkin_desc}（平安照片：{'開' if c.checkin_send_periodic_photo else '關'}）\n"
-            f"• 離鏡太久提醒：{oov_desc}\n"
-            f"• AI 分析模式：{'🎞️ 3連拍動作判斷' if c.burst_analysis_enabled else '📸 單張快速判斷'}\n"
-            f"• 動態靈敏度門檻：<b>{c.motion_threshold * 100:.1f}%</b>　冷卻：<b>{c.cooldown_seconds} 秒</b>\n"
-            f"• 自動錄製短片：{'🟢 開啟' if c.auto_record_clip else '⚪ 關閉'}（<b>{c.clip_duration_seconds} 秒</b>）\n"
-            f"• 監控區域：{html.escape(zones_desc)}\n"
-            f"• Gemini 行為判讀：{ai_desc}\n"
-            f"• 每日定時日報：{c.daily_report_time or '關閉'}　授權成員：<b>{len(c.allowed_chat_ids)}</b>"
+            "🎬 <b>毛孩小影廳</b>\n"
+            "──────────────\n"
+            "想立刻錄一段現場短片，還是回顧今天剪輯好的精華呢？輕觸下方選項即可："
+        )
+        return text, InlineKeyboardMarkup(rows)
+
+    def _render_settings(self) -> tuple[str, InlineKeyboardMarkup]:
+        """iPhone 設定 App 風格主頁：精簡呈現核心狀態＋4 大直覺分組，不洗版、好上手。"""
+        c = self.cfg
+        pets_str = " ＆ ".join(c.pet_profiles.keys()) if c.pet_profiles else "毛孩"
+        cams_str = "、".join(cam.entry.name for cam in self._cams.values())
+        mode_desc = (
+            "🍃 <b>外出守護中</b>（自動追蹤・異常提醒）"
+            if c.presence_mode == "away"
+            else "🏡 <b>在家靜音中</b>（省額度・保留危險圍籬）"
+        )
+        used_today = self.store.get_today_ai_usage(self._today_str())
+        if c.daily_ai_limit > 0:
+            h_used, h_cap = self._current_hourly_ai_cap()
+            budget_line = f"<b>{used_today}/{c.daily_ai_limit}</b> 次（本小時 {h_used}/{h_cap}）"
+        else:
+            budget_line = f"<b>{used_today}</b> 次（無上限）"
+        pending_cnt = len(self._pending_join_requests)
+        pending_tag = f"・📩{pending_cnt}待審" if pending_cnt > 0 else ""
+
+        text = (
+            "⚙️ <b>陽光小屋設定</b>\n"
+            "──────────────\n"
+            f"• 守護狀態：{mode_desc}\n"
+            f"• 主角鏡頭：<b>{html.escape(pets_str)}</b> ｜ {len(self._cams)} 處（{html.escape(cams_str)}）\n"
+            f"• AI 配速：{budget_line} ｜ <code>{html.escape(self.analyzer.model)}</code>\n"
+            f"• 家庭成員：<b>{len(c.allowed_chat_ids)} 位</b>{pending_tag}\n"
+            "──────────────\n"
+            "💡 像 iPhone 設定一樣，點下方分組進入細調："
         )
         kb = InlineKeyboardMarkup(
             [
                 [
                     InlineKeyboardButton(
-                        "🏠 切「在家模式」" if c.presence_mode == "away" else "🚗 切「外出警戒」",
+                        "🏡 切「在家靜音」" if c.presence_mode == "away" else "🍃 切「外出守護」",
                         callback_data="cfg:toggle_mode",
                     ),
-                    InlineKeyboardButton("🩺 7天看診健康摘要", callback_data="health:show"),
+                    InlineKeyboardButton("🔍 掃描找毛孩", callback_data="ptz:scan_pets"),
                 ],
                 [
                     InlineKeyboardButton(
-                        "💰 一鍵省錢耐撐組（2.5 Lite＋2h巡檢＋3分冷卻）",
+                        "✨ 一鍵省錢耐撐組（2.5 Lite＋24H配速）",
                         callback_data="cfg:preset_budget_safe",
                     )
                 ],
                 [
-                    InlineKeyboardButton(
-                        "⚡ 一鍵高頻即時追蹤（10分巡檢＋15秒冷卻＋影片）",
-                        callback_data="cfg:preset_realtime",
-                    )
+                    InlineKeyboardButton("🌿 守護與防爆 ›", callback_data="cfg:cat_guard"),
+                    InlineKeyboardButton("🐾 毛孩與安全 ›", callback_data="cfg:cat_pets"),
                 ],
                 [
-                    InlineKeyboardButton("🤖 切換 AI 模型", callback_data="cfg:menu_model"),
-                    InlineKeyboardButton(budget_btn_lbl, callback_data="cfg:menu_budget"),
-                ],
-                [
+                    InlineKeyboardButton(f"📷 鏡頭與錄影 ({len(self._cams)}) ›", callback_data="cfg:cat_cams"),
                     InlineKeyboardButton(
-                        f"🐶 狗狗參考照（{ref_count}/{pet_total}）",
-                        callback_data="petref:menu",
+                        f"🏡 家人與系統{pending_tag} ›",
+                        callback_data="cfg:cat_home",
                     ),
-                    InlineKeyboardButton(
-                        f"🔊 吠叫偵測：{'開' if c.bark_detect_enabled else '關'}",
-                        callback_data="bark:menu",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
-                        f"⚠️ 危險圍籬（{len(danger_labels)}）",
-                        callback_data="danger:menu",
-                    ),
-                    InlineKeyboardButton(
-                        f"🎬 每日精華：{'開' if c.daily_highlight_enabled else '關'}",
-                        callback_data="cfg:toggle_highlight",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
-                        f"📡 斷線告警：{c.offline_alert_minutes}分" if c.offline_alert_minutes > 0 else "📡 斷線告警：關",
-                        callback_data="cfg:cycle_offline",
-                    ),
-                    InlineKeyboardButton(
-                        f"🐾 只測寵物：{'開' if c.gemini_filter_pets_only else '關'}",
-                        callback_data="cfg:toggle_ai",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
-                        f"🚫 有人不拍：{'開' if c.ignore_when_person_present else '關'}",
-                        callback_data="cfg:toggle_no_person",
-                    ),
-                    InlineKeyboardButton(
-                        f"🎞️ 3連拍動作：{'開' if c.burst_analysis_enabled else '關'}",
-                        callback_data="cfg:toggle_burst",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton("⏱️ 巡檢頻率", callback_data="cfg:menu_checkin"),
-                    InlineKeyboardButton("👀 離鏡提醒", callback_data="cfg:menu_oov"),
-                ],
-                [
-                    InlineKeyboardButton(
-                        f"📋 定時平安報：{'開' if c.checkin_send_periodic_photo else '關'}",
-                        callback_data="cfg:toggle_checkin_photo",
-                    ),
-                    InlineKeyboardButton(
-                        f"🎥 自動錄影：{'開' if c.auto_record_clip else '關'}",
-                        callback_data="cfg:toggle_rec",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton("🎚️ 靈敏度", callback_data="cfg:menu_sens"),
-                    InlineKeyboardButton("⏱️ 冷卻秒數", callback_data="cfg:menu_cd"),
-                    InlineKeyboardButton("🎞️ 短片秒數", callback_data="cfg:menu_len"),
-                ],
-                [
-                    InlineKeyboardButton("📍 監控區域", callback_data="cfg:menu_zones"),
-                    InlineKeyboardButton(f"📷 攝影機管理（{len(self._cams)}台）", callback_data="cams:list"),
-                ],
-                [
-                    InlineKeyboardButton(
-                        f"👨‍👩‍👧 家人管理（{len(c.allowed_chat_ids)}人）",
-                        callback_data="mem:list",
-                    ),
-                    InlineKeyboardButton("🔄 GitHub 線上更新", callback_data="upd:check"),
                 ],
             ]
         )
         return text, kb
 
+    def _render_settings_guard(self) -> tuple[str, InlineKeyboardMarkup]:
+        """設定分組 1：AI 模型、每日防爆與 24H 配速、巡檢頻率、冷卻、靈敏度與連拍。"""
+        c = self.cfg
+        used_today = self.store.get_today_ai_usage(self._today_str())
+        unit_cost = estimate_call_cost_ntd(self.analyzer.model)
+        est_today = used_today * unit_cost
+        if c.daily_ai_limit > 0:
+            h_used, h_cap = self._current_hourly_ai_cap()
+            budget_desc = f"<b>{used_today} / {c.daily_ai_limit} 次</b>（本小時 {h_used}/{h_cap}｜付費約 NT${est_today:.1f}）"
+            budget_btn = f"💰 防爆上限 ({c.daily_ai_limit}) ›"
+        else:
+            budget_desc = f"<b>{used_today} 次 / 無上限</b>（付費約 NT${est_today:.1f}）"
+            budget_btn = "💰 防爆上限 (無) ›"
+        checkin_desc = f"每 <b>{c.checkin_interval_minutes} 分鐘</b>" if c.checkin_interval_minutes > 0 else "⚪ 關閉"
+        breakdown = self._format_ai_breakdown()
+        breakdown_line = f"• 消耗來源：{breakdown}\n" if breakdown else ""
+
+        text = (
+            "🌿 <b>守護與防爆設定</b>\n"
+            "──────────────\n"
+            f"• AI 模型：<code>{html.escape(self.analyzer.model)}</code>（約 NT${unit_cost:.2f}/次）\n"
+            f"• 今日防爆配速：{budget_desc}\n"
+            f"{breakdown_line}"
+            f"• 定時巡檢：{checkin_desc}　冷卻：<b>{c.cooldown_seconds} 秒</b>\n"
+            f"• 靈敏度：<b>{c.motion_threshold * 100:.1f}%</b>　畫面：{'🎞️ 3連拍' if c.burst_analysis_enabled else '📸 單張'}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "✨ 一鍵省錢耐撐組（2.5 Lite＋2h巡檢＋3分冷卻）",
+                        callback_data="cfg:preset_budget_safe",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "⚡ 一鍵高頻追蹤（10分巡檢＋15秒冷卻）",
+                        callback_data="cfg:preset_realtime",
+                    )
+                ],
+                [
+                    InlineKeyboardButton("🤖 AI 模型 ›", callback_data="cfg:menu_model"),
+                    InlineKeyboardButton(budget_btn, callback_data="cfg:menu_budget"),
+                ],
+                [
+                    InlineKeyboardButton("⏱️ 巡檢頻率 ›", callback_data="cfg:menu_checkin"),
+                    InlineKeyboardButton("⏳ 冷卻秒數 ›", callback_data="cfg:menu_cd"),
+                ],
+                [
+                    InlineKeyboardButton("🎚️ 靈敏度 ›", callback_data="cfg:menu_sens"),
+                    InlineKeyboardButton(
+                        f"🎞️ 3連拍：{'開' if c.burst_analysis_enabled else '關'}",
+                        callback_data="cfg:toggle_burst",
+                    ),
+                ],
+                [InlineKeyboardButton("‹ 返回小屋設定", callback_data="cfg:main")],
+            ]
+        )
+        return text, kb
+
+    def _render_settings_pets(self) -> tuple[str, InlineKeyboardMarkup]:
+        """設定分組 2：狗狗參考照、防拍人隱私、吠叫偵測、危險圍籬、監控區域、離鏡提醒。"""
+        c = self.cfg
+        ref_count = len(self._load_pet_ref_images())
+        pet_total = len(c.pet_profiles)
+        danger_labels = [
+            self._cams[k].entry.name for k in sorted(c.danger_cameras) if k in self._cams
+        ] + [c.zones[k].name for k in sorted(c.danger_zones) if k in c.zones]
+        danger_desc = "、".join(danger_labels) if danger_labels else "尚未設定（可設陽台）"
+        zones_desc = (
+            "、".join(c.zones[k].name if k in c.zones else k for k in sorted(c.watch_zones))
+            if c.watch_zones
+            else "全畫面守護"
+        )
+        bark_desc = (
+            f"🟢 開啟（{c.bark_db_threshold:.0f} dB / {c.bark_sustained_seconds}秒）"
+            if c.bark_detect_enabled
+            else "⚪ 關閉"
+        )
+        oov_desc = f"超過 <b>{c.out_of_view_alert_minutes} 分鐘</b>提醒" if c.out_of_view_alert_minutes > 0 else "⚪ 關閉"
+        person_desc = "🟢 有人不拍不錄" if c.ignore_when_person_present else "🟡 僅濾純人影"
+
+        text = (
+            "🐾 <b>毛孩與安全保護</b>\n"
+            "──────────────\n"
+            f"• 認狗參考照：<b>{ref_count}/{pet_total} 隻</b>（辨識更精準）\n"
+            f"• 只測寵物：{'🟢 開啟' if c.gemini_filter_pets_only else '⚪ 關閉'}　隱私保護：{person_desc}\n"
+            f"• 危險圍籬：{html.escape(danger_desc)}\n"
+            f"• 吠叫偵測：{bark_desc}\n"
+            f"• 監控區域：{html.escape(zones_desc)}\n"
+            f"• 離鏡提醒：{oov_desc}（平安照：{'開' if c.checkin_send_periodic_photo else '關'}）"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"🐶 認狗參考照 ({ref_count}/{pet_total}) ›", callback_data="petref:menu"),
+                    InlineKeyboardButton(f"⚠️ 危險圍籬 ({len(danger_labels)}) ›", callback_data="danger:menu"),
+                ],
+                [
+                    InlineKeyboardButton(
+                        f"🔊 吠叫偵測：{'開' if c.bark_detect_enabled else '關'} ›",
+                        callback_data="bark:menu",
+                    ),
+                    InlineKeyboardButton("📍 監控區域 ›", callback_data="cfg:menu_zones"),
+                ],
+                [
+                    InlineKeyboardButton(
+                        f"🐾 只測寵物：{'開' if c.gemini_filter_pets_only else '關'}",
+                        callback_data="cfg:toggle_ai",
+                    ),
+                    InlineKeyboardButton(
+                        f"🙈 有人不拍：{'開' if c.ignore_when_person_present else '關'}",
+                        callback_data="cfg:toggle_no_person",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton("👀 離鏡提醒 ›", callback_data="cfg:menu_oov"),
+                    InlineKeyboardButton(
+                        f"📋 平安照：{'開' if c.checkin_send_periodic_photo else '關'}",
+                        callback_data="cfg:toggle_checkin_photo",
+                    ),
+                ],
+                [InlineKeyboardButton("‹ 返回小屋設定", callback_data="cfg:main")],
+            ]
+        )
+        return text, kb
+
+    def _render_settings_cams(self) -> tuple[str, InlineKeyboardMarkup]:
+        """設定分組 3：攝影機管理、雲台旋轉、自動錄影、短片秒數、每日精華與斷線告警。"""
+        c = self.cfg
+        cams_desc = "、".join(f"{cam.entry.name}({cam.media.current_ip})" for cam in self._cams.values())
+        offline_desc = f"斷線 {c.offline_alert_minutes} 分鐘通知" if c.offline_alert_minutes > 0 else "⚪ 關閉"
+        text = (
+            "📷 <b>鏡頭與錄影設定</b>\n"
+            "──────────────\n"
+            f"• 守望鏡頭：<b>{len(self._cams)} 台</b>（{html.escape(cams_desc)}）\n"
+            f"• 自動錄影：{'🟢 開啟' if c.auto_record_clip else '⚪ 關閉'}（每段 <b>{c.clip_duration_seconds} 秒</b>）\n"
+            f"• 每日精華短片：{'🟢 隨日報自動剪輯' if c.daily_highlight_enabled else '⚪ 關閉'}\n"
+            f"• 斷線提醒：{offline_desc}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"📷 攝影機管理 ({len(self._cams)}台) ›", callback_data="cams:list"),
+                    InlineKeyboardButton("🕹️ 轉動鏡頭 ›", callback_data="ptz_menu"),
+                ],
+                [
+                    InlineKeyboardButton(
+                        f"🎥 自動錄影：{'開' if c.auto_record_clip else '關'}",
+                        callback_data="cfg:toggle_rec",
+                    ),
+                    InlineKeyboardButton(f"🎞️ 短片 {c.clip_duration_seconds}秒 ›", callback_data="cfg:menu_len"),
+                ],
+                [
+                    InlineKeyboardButton(
+                        f"🎬 每日精華：{'開' if c.daily_highlight_enabled else '關'}",
+                        callback_data="cfg:toggle_highlight",
+                    ),
+                    InlineKeyboardButton(
+                        f"📡 斷線告警：{c.offline_alert_minutes}分" if c.offline_alert_minutes > 0 else "📡 斷線告警：關",
+                        callback_data="cfg:cycle_offline",
+                    ),
+                ],
+                [InlineKeyboardButton("‹ 返回小屋設定", callback_data="cfg:main")],
+            ]
+        )
+        return text, kb
+
+    def _render_settings_home(self) -> tuple[str, InlineKeyboardMarkup]:
+        """設定分組 4：家人共用與核准、小屋系統狀態、AI 測試、GitHub 線上更新。"""
+        c = self.cfg
+        online_cams = sum(1 for cam in self._cams.values() if cam.stream_connected)
+        pending_cnt = len(self._pending_join_requests)
+        pending_line = f"（📩 <b>{pending_cnt} 位等待核准</b>）" if pending_cnt > 0 else ""
+        text = (
+            "🏡 <b>家人與小屋系統</b>\n"
+            "──────────────\n"
+            f"• 已授權家人：<b>{len(c.allowed_chat_ids)} 位</b>{pending_line}\n"
+            f"• 鏡頭連線狀態：<b>{online_cams}/{len(self._cams)} 台</b> 穩定守望中\n"
+            f"• 每日溫馨日報：<b>{c.daily_report_time or '關閉'}</b>（可用 <code>/daily 21:00</code> 調整）"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"👨‍👩‍👧 家人管理 ({len(c.allowed_chat_ids)}人) ›",
+                        callback_data="mem:list",
+                    ),
+                    InlineKeyboardButton("📡 小屋狀態 ›", callback_data="diag:refresh"),
+                ],
+                [
+                    InlineKeyboardButton("🧪 測試 AI 辨識", callback_data="diag:test_ai"),
+                    InlineKeyboardButton("🔄 線上更新 ›", callback_data="upd:check"),
+                ],
+                [InlineKeyboardButton("‹ 返回小屋設定", callback_data="cfg:main")],
+            ]
+        )
+        return text, kb
+
     def _main_icon_keyboard(self) -> ReplyKeyboardMarkup:
-        """常駐於 Telegram 底部的 ICON 快捷選單（免打指令直接點）。"""
-        mode_btn = "🚗 外出警戒中" if self.cfg.presence_mode == "away" else "🏠 在家靜音中"
+        """iPhone 單手拇指友善 3×2 吉卜力風格底部快捷列（不換行、零負擔、家人一看就會用）。"""
+        mode_btn = "🍃 外出守護" if self.cfg.presence_mode == "away" else "🏡 在家靜音"
         return ReplyKeyboardMarkup(
             [
                 [
-                    KeyboardButton("🐾 寵物現況"),
-                    KeyboardButton("🔍 掃描找狗狗"),
-                    KeyboardButton("📷 攝影機"),
+                    KeyboardButton("🌿 看毛孩"),
+                    KeyboardButton("📸 拍即時"),
+                    KeyboardButton("🎬 看短片"),
                 ],
                 [
-                    KeyboardButton("📸 即時畫面"),
-                    KeyboardButton("🎬 錄製短片"),
-                    KeyboardButton("🕹️ 轉動鏡頭"),
-                ],
-                [
-                    KeyboardButton("🐶 今日紀錄"),
-                    KeyboardButton("🩺 健康摘要"),
-                    KeyboardButton("⚙️ 設定中心"),
-                ],
-                [
+                    KeyboardButton("📖 成長日記"),
                     KeyboardButton(mode_btn),
-                    KeyboardButton("📡 系統狀態"),
-                    KeyboardButton("🔄 線上更新"),
+                    KeyboardButton("⚙️ 小屋設定"),
                 ],
             ],
             resize_keyboard=True,
             is_persistent=True,
-            input_field_placeholder="直接點下方 ICON 快捷選單操作 👇",
+            input_field_placeholder="輕觸下方陽光小屋按鈕 🌿",
         )
 
     # ------------------------------------------------------------------
@@ -2779,20 +2954,8 @@ class LitePetMonitorBot:
 
     @_authorized_only
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        pets_str = "、".join(self.cfg.pet_profiles.keys()) if self.cfg.pet_profiles else "寵物"
-        cams_str = "、".join(c.entry.name for c in self._cams.values())
-        text = (
-            "🐾 <b>Tapo × QNAP TS-131P 寵物監控已就緒</b>\n"
-            f"📷 監控攝影機：<b>{len(self._cams)} 台</b>（{html.escape(cams_str)}）\n"
-            f"🎯 目前鎖定辨識：<b>{html.escape(pets_str)}</b>\n\n"
-            "👇 直接點選下方 <b>ICON 快捷選單</b> 就能隨時查在鏡現況、健康摘要、切換在家/外出、找狗狗、調設定與更新！"
-        )
-        if update.message:
-            await update.message.reply_text(
-                text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._main_icon_keyboard(),
-            )
+        if update.effective_chat:
+            await self._send_ghibli_welcome(update.effective_chat.id)
 
     @_authorized_only
     async def cmd_where(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2815,8 +2978,10 @@ class LitePetMonitorBot:
         self.store.set_presence_mode("home")
         if update.message:
             await update.message.reply_text(
-                "🏠 已切換為 <b>【在家模式】</b>\n"
-                "一般走動與定時巡檢將暫停推播（省 Gemini 額度不洗版），但仍保留 <b>危險電子圍籬</b> 與所有手動查詢功能！",
+                "🏡 <b>已切換「在家靜音中」</b>\n"
+                "──────────────\n"
+                "家人回家休息時不再打擾，也幫你省下 AI 額度 🌿\n"
+                "（仍會默默守護 <b>危險圍籬</b>，隨時也能點「🌿 看毛孩」或「📸 拍即時」查看）",
                 parse_mode=ParseMode.HTML,
                 reply_markup=self._main_icon_keyboard(),
             )
@@ -2826,8 +2991,10 @@ class LitePetMonitorBot:
         self.store.set_presence_mode("away")
         if update.message:
             await update.message.reply_text(
-                "🚗 已切換為 <b>【外出警戒模式】</b>\n"
-                "3 鏡頭全自動寵物動態追蹤、吠叫聲響偵測、定時巡檢與異常警報已全面啟動！",
+                "🍃 <b>已切換「外出守護中」</b>\n"
+                "──────────────\n"
+                "出門安心交給小屋守望 🐾\n"
+                f"{len(self._cams)} 處鏡頭自動守護、尿尿／異常提醒與 24H 智能配速皆已啟動！",
                 parse_mode=ParseMode.HTML,
                 reply_markup=self._main_icon_keyboard(),
             )
@@ -2836,7 +3003,7 @@ class LitePetMonitorBot:
     async def cmd_highlight(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         if update.message:
-            await update.message.reply_text("🎬 正在為你剪輯今日毛孩精華縮時短片，請稍候約 15~30 秒...")
+            await update.message.reply_text("✨ 正在把今天毛孩的可愛片段剪成精華小電影，稍候約 15~30 秒...")
         asyncio.create_task(self._send_daily_highlight(chat_id=chat_id, notify_empty=True))
 
     @_authorized_only
@@ -2847,6 +3014,15 @@ class LitePetMonitorBot:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
 
         icon_labels = {
+            # 新版吉卜力 iPhone 3×2 快捷列
+            "🌿 看毛孩",
+            "📸 拍即時",
+            "🎬 看短片",
+            "📖 成長日記",
+            "🍃 外出守護",
+            "🏡 在家靜音",
+            "⚙️ 小屋設定",
+            # 完整相容舊版按鈕文字
             "🐾 寵物現況",
             "🔍 掃描找狗狗",
             "📷 攝影機",
@@ -2869,66 +3045,45 @@ class LitePetMonitorBot:
             self._ip_wizard.pop(chat_id, None)
             self._pending_pet_ref.pop(chat_id, None)
 
-        if label == "🐾 寵物現況":
+        if label in {"🌿 看毛孩", "🐾 寵物現況"}:
             asyncio.create_task(self._send_live_pet_status(chat_id))
         elif label == "🔍 掃描找狗狗":
             asyncio.create_task(self._run_ptz_find_pets(chat_id))
         elif label == "📷 攝影機":
             await self.cmd_cams(update, context)
-        elif label == "📸 即時畫面":
+        elif label in {"📸 拍即時", "📸 即時畫面"}:
             asyncio.create_task(self._send_snap(chat_id))
-        elif label == "🎬 錄製短片":
-            rows: list[list[InlineKeyboardButton]] = []
-            if len(self._cams) > 1:
-                for cam in self._cams.values():
-                    rows.append(
-                        [
-                            InlineKeyboardButton(
-                                f"🎥 錄製【{cam.entry.name}】{self.cfg.clip_duration_seconds} 秒短片",
-                                callback_data=f"rec_cam:{cam.entry.key}",
-                            )
-                        ]
-                    )
-            else:
-                rows.append(
-                    [
-                        InlineKeyboardButton(
-                            f"🎥 立即錄 {self.cfg.clip_duration_seconds} 秒新短片",
-                            callback_data="rec_now",
-                        )
-                    ]
-                )
-            rows.append([InlineKeyboardButton("🎞️ 產生今日毛孩精華短片", callback_data="highlight:now")])
-            rows.append([InlineKeyboardButton("📂 重看最近一次短片", callback_data="last_clip")])
+        elif label in {"🎬 看短片", "🎬 錄製短片"}:
+            text, kb = self._render_clip_menu()
             await update.message.reply_text(
-                "🎬 <b>選擇短片操作</b>",
+                text,
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(rows),
+                reply_markup=kb,
             )
         elif label == "🕹️ 轉動鏡頭":
             await self.cmd_ptz(update, context)
-        elif label == "🐶 今日紀錄":
+        elif label in {"📖 成長日記", "🐶 今日紀錄"}:
             await self.cmd_today(update, context)
         elif label == "🩺 健康摘要":
             await self.cmd_health(update, context)
-        elif label == "⚙️ 設定中心":
+        elif label in {"⚙️ 小屋設定", "⚙️ 設定中心"}:
             await self.cmd_settings(update, context)
-        elif label == "🚗 外出警戒中":
+        elif label in {"🍃 外出守護", "🚗 外出警戒中"}:
             await self.cmd_home(update, context)
-        elif label == "🏠 在家靜音中":
+        elif label in {"🏡 在家靜音", "🏠 在家靜音中"}:
             await self.cmd_away(update, context)
         elif label == "🔕 靜音 30 分":
             self._muted_until = time.time() + 30 * 60
             until_str = datetime.fromtimestamp(self._muted_until, tz=self.tz).strftime("%H:%M")
             await update.message.reply_text(
-                f"🔕 已暫停推播 <b>30 分鐘</b>（至 {until_str}），點「🔔 恢復通知」可隨時解除。",
+                f"🔕 已安靜 <b>30 分鐘</b>（至 {until_str}），隨時點「🔔 恢復通知」即可解除。",
                 parse_mode=ParseMode.HTML,
                 reply_markup=self._main_icon_keyboard(),
             )
         elif label == "🔔 恢復通知":
             self._muted_until = 0.0
             await update.message.reply_text(
-                "🔔 已恢復即時推播通知！",
+                "🔔 已恢復即時守護通知！",
                 reply_markup=self._main_icon_keyboard(),
             )
         elif label in {"🩺 系統狀態", "📡 系統狀態"}:
@@ -2976,7 +3131,7 @@ class LitePetMonitorBot:
         try:
             status_msg = await self._app.bot.send_message(
                 chat_id=chat_id,
-                text=f"📸 正在並行擷取 <b>{len(targets)} 台</b>鏡頭即時畫面...",
+                text=f"📸 正在為你拍下 <b>{len(targets)} 處</b>小屋即時畫面...",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -2988,12 +3143,22 @@ class LitePetMonitorBot:
                 img = await asyncio.wait_for(
                     self._capture_snapshot_resilient(cam.entry.key), timeout=45.0
                 )
+                snap_kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("🕹️ 轉動鏡頭", callback_data=f"ptz_sel:{cam.entry.key}"),
+                            InlineKeyboardButton("🎬 錄這台", callback_data=f"rec_cam:{cam.entry.key}"),
+                            InlineKeyboardButton("🔍 找毛孩", callback_data="ptz:scan_pets"),
+                        ]
+                    ]
+                )
                 await self._send_photo_safe(
                     chat_id=chat_id,
                     image_bytes=img,
                     filename=f"tapo_live_{cam.entry.key}.jpg",
-                    caption=f"📸 【{cam.entry.name}】Tapo 即時畫面",
+                    caption=f"🌿 【{cam.entry.name}】此刻窗邊畫面",
                     parse_mode=None,
+                    reply_markup=snap_kb,
                 )
             except asyncio.TimeoutError:
                 await self._app.bot.send_message(
@@ -3054,9 +3219,13 @@ class LitePetMonitorBot:
             kb = InlineKeyboardMarkup(
                 [
                     [
-                        InlineKeyboardButton("🩺 7天看診健康摘要", callback_data="health:show"),
-                        InlineKeyboardButton("🎬 產生今日精華短片", callback_data="highlight:now"),
-                    ]
+                        InlineKeyboardButton("🩺 7天健康本 ›", callback_data="health:show"),
+                        InlineKeyboardButton("✨ 今日精華短片", callback_data="highlight:now"),
+                    ],
+                    [
+                        InlineKeyboardButton("🌿 看看毛孩現在", callback_data="pet:status_now"),
+                        InlineKeyboardButton("🔍 左右找毛孩", callback_data="ptz:scan_pets"),
+                    ],
                 ]
             )
             await update.message.reply_text(
@@ -4556,7 +4725,21 @@ class LitePetMonitorBot:
                     reply_markup=self._ptz_kb(cam.entry.key),
                 )
             except Exception:
-                pass
+                if self._app is not None:
+                    await self._app.bot.send_message(
+                        chat_id=cid,
+                        text=self._ptz_header(cam),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._ptz_kb(cam.entry.key),
+                    )
+        elif data == "clip:menu":
+            await q.answer()
+            t, kb = self._render_clip_menu()
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                if self._app is not None:
+                    await self._app.bot.send_message(chat_id=cid, text=t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "ptz:scan_pets":
             await q.answer("正在左右掃描找狗狗...")
             asyncio.create_task(self._run_ptz_find_pets(cid))
@@ -4577,11 +4760,32 @@ class LitePetMonitorBot:
             self._pending_pet_ref.pop(cid, None)
             await q.answer()
             t, kb = self._render_settings()
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                if self._app is not None:
+                    await self._app.bot.send_message(chat_id=cid, text=t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:cat_guard":
+            await q.answer()
+            t, kb = self._render_settings_guard()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:cat_pets":
+            self._pending_pet_ref.pop(cid, None)
+            await q.answer()
+            t, kb = self._render_settings_pets()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:cat_cams":
+            await q.answer()
+            t, kb = self._render_settings_cams()
+            await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+        elif data == "cfg:cat_home":
+            await q.answer()
+            t, kb = self._render_settings_home()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_mode":
             new_mode = "home" if self.cfg.presence_mode == "away" else "away"
             self.store.set_presence_mode(new_mode)
-            label = "🏠 已切換「在家模式」（靜音省額度，僅保留危險圍籬）" if new_mode == "home" else "🚗 已切換「外出警戒模式」（全自動監控啟動）"
+            label = "🏡 已切換「在家靜音中」（省額度不打擾，保留危險圍籬）" if new_mode == "home" else "🍃 已切換「外出守護中」（全自動守望啟動）"
             await q.answer(label, show_alert=True)
             t, kb = self._render_settings()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -4656,7 +4860,7 @@ class LitePetMonitorBot:
                 if self.cfg.daily_highlight_enabled
                 else "⚪ 已關閉每日精華短片"
             )
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_cams()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:cycle_offline":
             cycle = [0, 3, 5, 10]
@@ -4667,7 +4871,7 @@ class LitePetMonitorBot:
             await q.answer(
                 f"📡 鏡頭斷線告警：{nxt} 分鐘未回傳畫面即通知" if nxt > 0 else "⚪ 已關閉鏡頭斷線告警"
             )
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_cams()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_model":
             await q.answer()
@@ -4681,7 +4885,7 @@ class LitePetMonitorBot:
             self.analyzer._model_429_until.pop(model_id, None)
             self.analyzer.quota_backoff_until = 0.0
             await q.answer(f"已切換 AI 模型為 {model_id}", show_alert=True)
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_guard()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_budget":
             await q.answer()
@@ -4785,14 +4989,14 @@ class LitePetMonitorBot:
             self.cfg.auto_record_clip = True
             self.cfg.gemini_filter_pets_only = True
             self.store.save()
-            await q.answer("⚡ 已套用省額度即時追蹤（10分巡檢＋15秒冷卻＋自動錄影）！", show_alert=True)
-            t, kb = self._render_settings()
+            await q.answer("⚡ 已套用高頻即時追蹤（10分巡檢＋15秒冷卻＋自動錄影）！", show_alert=True)
+            t, kb = self._render_settings_guard()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_rec":
             self.cfg.auto_record_clip = not self.cfg.auto_record_clip
             self.store.save()
             await q.answer("已更新自動錄影")
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_cams()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_ai":
             self.cfg.gemini_filter_pets_only = not self.cfg.gemini_filter_pets_only
@@ -4800,7 +5004,7 @@ class LitePetMonitorBot:
             await q.answer(
                 "已開啟「只測寵物」模式" if self.cfg.gemini_filter_pets_only else "已關閉「只測寵物」過濾"
             )
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_pets()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_no_person":
             self.cfg.ignore_when_person_present = not self.cfg.ignore_when_person_present
@@ -4810,7 +5014,7 @@ class LitePetMonitorBot:
                 if self.cfg.ignore_when_person_present
                 else "已切換為僅過濾純人影／人走過"
             )
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_pets()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_checkin_photo":
             self.cfg.checkin_send_periodic_photo = not self.cfg.checkin_send_periodic_photo
@@ -4820,7 +5024,7 @@ class LitePetMonitorBot:
                 if self.cfg.checkin_send_periodic_photo
                 else "已改為安靜巡檢（僅離鏡或異常才提醒）"
             )
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_pets()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_checkin":
             await q.answer()
@@ -4851,8 +5055,8 @@ class LitePetMonitorBot:
                         for lbl, v in opts[3:]
                     ],
                     [
-                        InlineKeyboardButton("💰 返回防爆上限", callback_data="cfg:menu_budget"),
-                        InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main"),
+                        InlineKeyboardButton("💰 防爆上限", callback_data="cfg:menu_budget"),
+                        InlineKeyboardButton("‹ 返回守護設定", callback_data="cfg:cat_guard"),
                     ],
                 ]
             )
@@ -4864,7 +5068,7 @@ class LitePetMonitorBot:
                 f"• 每 <b>60 分</b>：{cam_cnt * 24} 次/天（推薦，留足額度給動態）\n"
                 f"• 每 <b>120 分</b>：{cam_cnt * 12} 次/天（超省）\n"
                 f"• 每 <b>180 分</b>：{cam_cnt * 8} 次/天（極省）\n"
-                "• <b>關閉</b>：0 次/天（完全靠動態偵測＋隨時手動點「🐾 寵物現況」）",
+                "• <b>關閉</b>：0 次/天（完全靠動態偵測＋隨時手動點「🌿 看毛孩」）",
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
             )
@@ -4872,7 +5076,7 @@ class LitePetMonitorBot:
             self.cfg.checkin_interval_minutes = int(data.split(":", 2)[2])
             self.store.save()
             await q.answer("已更新定時巡檢頻率")
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_guard()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_oov":
             await q.answer()
@@ -4901,7 +5105,7 @@ class LitePetMonitorBot:
                         )
                         for lbl, v in opts[3:]
                     ],
-                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                    [InlineKeyboardButton("‹ 返回毛孩與安全", callback_data="cfg:cat_pets")],
                 ]
             )
             await q.edit_message_text(
@@ -4913,7 +5117,7 @@ class LitePetMonitorBot:
             self.cfg.out_of_view_alert_minutes = int(data.split(":", 2)[2])
             self.store.save()
             await q.answer("已更新離鏡提醒時間")
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_pets()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:toggle_burst":
             self.cfg.burst_analysis_enabled = not self.cfg.burst_analysis_enabled
@@ -4921,7 +5125,7 @@ class LitePetMonitorBot:
             await q.answer(
                 "已切換為 3 連拍動作判斷" if self.cfg.burst_analysis_enabled else "已切換為單張快速判斷"
             )
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_guard()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_sens":
             await q.answer()
@@ -4948,7 +5152,7 @@ class LitePetMonitorBot:
                         )
                         for lbl, v in opts[2:]
                     ],
-                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                    [InlineKeyboardButton("‹ 返回守護設定", callback_data="cfg:cat_guard")],
                 ]
             )
             await q.edit_message_text(
@@ -4960,7 +5164,7 @@ class LitePetMonitorBot:
             self.cfg.motion_threshold = float(data.split(":", 2)[2])
             self.store.save()
             await q.answer("已更新靈敏度")
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_guard()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_cd":
             await q.answer()
@@ -4981,7 +5185,7 @@ class LitePetMonitorBot:
                         )
                         for s in (120, 180, 300)
                     ],
-                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                    [InlineKeyboardButton("‹ 返回守護設定", callback_data="cfg:cat_guard")],
                 ]
             )
             await q.edit_message_text(
@@ -4993,14 +5197,21 @@ class LitePetMonitorBot:
             self.cfg.cooldown_seconds = int(data.split(":", 2)[2])
             self.store.save()
             await q.answer("已更新冷卻秒數")
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_guard()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_len":
             await q.answer()
+            cur_len = int(self.cfg.clip_duration_seconds)
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton(f"{s}秒", callback_data=f"cfg:set_len:{s}") for s in (8, 12, 18, 25)],
-                    [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if cur_len == s else ''}{s}秒",
+                            callback_data=f"cfg:set_len:{s}",
+                        )
+                        for s in (8, 12, 18, 25)
+                    ],
+                    [InlineKeyboardButton("‹ 返回鏡頭與錄影", callback_data="cfg:cat_cams")],
                 ]
             )
             await q.edit_message_text("🎞️ <b>選擇自動錄影短片長度</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -5008,7 +5219,7 @@ class LitePetMonitorBot:
             self.cfg.clip_duration_seconds = int(data.split(":", 2)[2])
             self.store.save()
             await q.answer("已更新短片長度")
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_cams()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_zones":
             await q.answer()
@@ -5029,7 +5240,7 @@ class LitePetMonitorBot:
                         )
                     ]
                 )
-            rows.append([InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")])
+            rows.append([InlineKeyboardButton("‹ 返回毛孩與安全", callback_data="cfg:cat_pets")])
             await q.edit_message_text(
                 "📍 <b>選擇要監控的區域</b>\n（可用 <code>/setzone key:中文 x1,y1,x2,y2</code> 新增自訂區域）",
                 parse_mode=ParseMode.HTML,
@@ -5038,7 +5249,7 @@ class LitePetMonitorBot:
         elif data.startswith("cfg:tz:"):
             self.store.toggle_watch_zone(data.split(":", 2)[2])
             await q.answer("已更新區域設定")
-            t, kb = self._render_settings()
+            t, kb = self._render_settings_pets()
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "diag:refresh":
             await q.answer("已重新整理即時狀態")
@@ -5095,16 +5306,11 @@ class LitePetMonitorBot:
             except Exception:
                 pass
             if self._app is not None:
-                pets_lbl = "／".join(self.cfg.pet_profiles.keys()) or "毛孩"
                 try:
-                    await self._app.bot.send_message(
-                        chat_id=target_id,
-                        text=(
-                            f"🎉 <b>歡迎加入！管理員已核准你的權限</b>\n"
-                            f"現在你可以隨時點下方按鈕查看 <b>{html.escape(pets_lbl)}</b> 即時畫面、短片與健康紀錄 👇"
-                        ),
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=self._main_icon_keyboard(),
+                    await self._send_ghibli_welcome(
+                        target_id,
+                        headline="🎉 <b>歡迎加入陽光毛孩小屋！</b>",
+                        extra_note="✨ 管理員已為你開通權限，一起隨時守護毛孩吧 🐾",
                     )
                 except Exception:
                     logger.warning("傳送核准歡迎訊息給 target_id=%s 失敗", target_id)
@@ -5153,32 +5359,32 @@ class LitePetMonitorBot:
     async def _post_init(self, app: Application) -> None:
         await app.bot.set_my_commands(
             [
-                BotCommand("start", "🐾 顯示底部 ICON 快捷選單"),
-                BotCommand("where", "🐾 立即查 Natasha/Wanda 在鏡現況"),
-                BotCommand("health", "🩺 7 天看診用健康趨勢摘要"),
-                BotCommand("home", "🏠 切換「在家模式」（靜音省額度）"),
-                BotCommand("away", "🚗 切換「外出警戒模式」（全啟動）"),
-                BotCommand("highlight", "🎬 立即剪輯今日毛孩精華短片"),
-                BotCommand("find", "🔍 全部鏡頭左右掃描找狗狗"),
-                BotCommand("snap", "📸 查看全部或指定鏡頭即時畫面"),
-                BotCommand("clip", "🎬 觀看或錄製短片"),
-                BotCommand("today", "🐶 查看今日 Natasha/Wanda 統計"),
-                BotCommand("cams", "📷 查看與管理多台攝影機"),
-                BotCommand("addcam", "➕ 新增 Tapo 攝影機（免進 NAS）"),
+                BotCommand("start", "🏡 開啟吉卜力陽光小屋選單"),
+                BotCommand("where", "🌿 馬上看看 Natasha / Wanda 現況"),
+                BotCommand("snap", "📸 拍下即時窗邊畫面"),
+                BotCommand("clip", "🎬 開啟毛孩小影廳／錄短片"),
+                BotCommand("today", "📖 翻開毛孩今日成長日記"),
+                BotCommand("health", "🩺 7 天看診用健康本"),
+                BotCommand("home", "🏡 切換「在家靜音中」"),
+                BotCommand("away", "🍃 切換「外出守護中」"),
+                BotCommand("find", "🔍 全部鏡頭左右掃描找毛孩"),
+                BotCommand("highlight", "✨ 剪輯今日毛孩精華縮時"),
+                BotCommand("ptz", "🕹️ 轉動 Tapo 雲台鏡頭"),
+                BotCommand("cams", "📷 管理多台攝影機"),
+                BotCommand("settings", "⚙️ 開啟 iPhone 風小屋設定"),
+                BotCommand("members", "👨‍👩‍👧 家人共用與一鍵核准"),
+                BotCommand("status", "📡 檢查小屋系統狀態"),
+                BotCommand("update", "🔄 從 GitHub 一鍵更新"),
+                BotCommand("daily", "📅 設定每日溫馨日報時間"),
+                BotCommand("setpets", "🏷️ 更改鎖定辨識的狗狗名稱"),
+                BotCommand("addcam", "➕ 新增 Tapo 攝影機"),
                 BotCommand("renamecam", "✏️ 更改攝影機名稱"),
                 BotCommand("delcam", "🗑️ 移除攝影機"),
-                BotCommand("settings", "⚙️ 開啟設定中心"),
-                BotCommand("ptz", "🕹️ 旋轉 Tapo 雲台鏡頭"),
-                BotCommand("setpets", "🏷️ 更改鎖定辨識的狗狗名稱"),
-                BotCommand("daily", "📅 設定每日定時日報"),
-                BotCommand("members", "👨‍👩‍👧 管理 iPhone 家人共用"),
                 BotCommand("setzone", "📍 新增自訂監控區域"),
                 BotCommand("setkey", "🤖 設定 Gemini API Key"),
-                BotCommand("setip", "📡 更改 Tapo 攝影機區網 IP"),
+                BotCommand("setip", "📡 更改攝影機區網 IP"),
                 BotCommand("mute", "🔕 暫停推播通知"),
                 BotCommand("unmute", "🔔 恢復推播通知"),
-                BotCommand("update", "🔄 從 GitHub 一鍵更新"),
-                BotCommand("status", "📡 檢查系統狀態"),
             ]
         )
         for cam_key in list(self._cams.keys()):
@@ -5187,31 +5393,27 @@ class LitePetMonitorBot:
         self._checkin_task = asyncio.create_task(self._checkin_loop())
         self._watchdog_task = asyncio.create_task(self._camera_watchdog_loop())
 
-        icon_flag = Path(self.settings.data_dir) / ".icon_menu_v2_sent"
+        just_updated = self.updater.consume_just_updated_notice()
+        icon_flag = Path(self.settings.data_dir) / ".icon_menu_v3_ghibli_sent"
         if not icon_flag.exists():
             icon_flag.parent.mkdir(parents=True, exist_ok=True)
             icon_flag.write_text("ok", encoding="utf-8")
+            ver_note = f"✨ 已更新至版本 <code>{html.escape(just_updated)}</code>，全新吉卜力 × iPhone 直覺介面啟用！" if just_updated else "✨ 全新吉卜力 × iPhone 精簡 6 鍵介面已啟用！"
             for cid in list(self.cfg.allowed_chat_ids):
                 try:
-                    await app.bot.send_message(
-                        chat_id=cid,
-                        text=(
-                            "🐾 <b>在鏡監控與找狗狗功能已升級！</b>\n"
-                            "底部選單已新增「<b>🐾 寵物現況</b>」、「<b>🩺 健康摘要</b>」與「<b>🚗 外出／🏠 在家切換</b>」 👇"
-                        ),
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=self._main_icon_keyboard(),
+                    await self._send_ghibli_welcome(
+                        cid,
+                        headline="🏡 <b>陽光毛孩小屋・全新吉卜力介面登場！</b>",
+                        extra_note=ver_note,
                     )
                 except Exception:
                     pass
-
-        just_updated = self.updater.consume_just_updated_notice()
-        if just_updated:
+        elif just_updated:
             for cid in list(self.cfg.allowed_chat_ids):
                 try:
                     await app.bot.send_message(
                         chat_id=cid,
-                        text=f"🎉 <b>QNAP TS-131P 寵物監控已更新並重啟完成！</b>（版本 <code>{html.escape(just_updated)}</code>）",
+                        text=f"✨ <b>陽光毛孩小屋已更新完成！</b>（版本 <code>{html.escape(just_updated)}</code>）",
                         parse_mode=ParseMode.HTML,
                         reply_markup=self._main_icon_keyboard(),
                     )
