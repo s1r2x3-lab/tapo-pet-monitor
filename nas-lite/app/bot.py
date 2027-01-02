@@ -137,10 +137,7 @@ def _authorized_only(
     ) -> None:
         chat = update.effective_chat
         if chat is None or chat.id not in self.store.config.allowed_chat_ids:
-            if update.message:
-                await update.message.reply_text("⛔ 權限不足：此機器人僅限授權家庭成員使用。")
-            elif update.callback_query:
-                await update.callback_query.answer("⛔ 權限不足", show_alert=True)
+            await self._handle_unauthorized_access(update)
             return
         await func(self, update, context)
 
@@ -192,6 +189,7 @@ class LitePetMonitorBot:
         self._ai_breakdown: Counter[str] = Counter()
         self._missing_key_warned = False
         self._ip_wizard: dict[int, dict[str, Any]] = {}
+        self._pending_join_requests: dict[int, dict[str, Any]] = {}
         self._pet_refs_dir = Path(settings.data_dir) / "pet_refs"
         self._pending_pet_ref: dict[int, str] = {}
         self._pet_ref_cache: dict[str, bytes] = {}
@@ -2734,6 +2732,10 @@ class LitePetMonitorBot:
                     InlineKeyboardButton(f"📷 攝影機管理（{len(self._cams)}台）", callback_data="cams:list"),
                 ],
                 [
+                    InlineKeyboardButton(
+                        f"👨‍👩‍👧 家人管理（{len(c.allowed_chat_ids)}人）",
+                        callback_data="mem:list",
+                    ),
                     InlineKeyboardButton("🔄 GitHub 線上更新", callback_data="upd:check"),
                 ],
             ]
@@ -3154,20 +3156,144 @@ class LitePetMonitorBot:
         self.store.save()
         await update.message.reply_text(f"✅ 已設定每天 <b>{arg}</b> 自動推播寵物日報！", parse_mode=ParseMode.HTML)
 
-    @_authorized_only
-    async def cmd_members(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message:
+    async def _handle_unauthorized_access(self, update: Update) -> None:
+        """未授權使用者按 /start 或發訊息時，自動通知主管理員並附「✅ 一鍵核准／❌ 拒絕」按鈕。"""
+        chat = update.effective_chat
+        if update.callback_query is not None:
+            try:
+                await update.callback_query.answer("⛔ 權限不足，請先按 /start 申請加入家庭名單。", show_alert=True)
+            except Exception:
+                pass
             return
-        rows = [
-            f"• <code>{cid}</code>{'（主管理員）' if cid == self.settings.telegram_chat_id else ''}"
-            for cid in sorted(self.cfg.allowed_chat_ids)
-        ]
+        if chat is None or update.message is None:
+            return
+
+        user = update.effective_user
+        chat_type = getattr(chat, "type", "private") or "private"
+        chat_title = (getattr(chat, "title", "") or "").strip()
+        if chat_type != "private" and chat_title:
+            display_name = f"群組「{chat_title}」"
+        elif user is not None:
+            full = " ".join(
+                p for p in [getattr(user, "first_name", "") or "", getattr(user, "last_name", "") or ""] if p
+            ).strip()
+            display_name = full or (getattr(user, "username", "") or f"成員 {chat.id}")
+        else:
+            display_name = f"成員 {chat.id}"
+        username = (getattr(user, "username", "") or "").strip() if user is not None else ""
+        uname_str = f"（@{username}）" if username else ""
+
+        now = time.time()
+        existing = self._pending_join_requests.get(chat.id)
+        if existing and (now - float(existing.get("ts", 0.0))) < 300.0:
+            await update.message.reply_text(
+                "⏳ <b>已送出加入申請，請等待管理員按下「✅ 核准」</b>\n"
+                f"（你的 Chat ID：<code>{chat.id}</code>）",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if len(self._pending_join_requests) >= 50:
+            oldest_key = min(
+                self._pending_join_requests,
+                key=lambda k: float(self._pending_join_requests[k].get("ts", 0.0)),
+            )
+            self._pending_join_requests.pop(oldest_key, None)
+
+        self._pending_join_requests[chat.id] = {
+            "name": display_name,
+            "username": username,
+            "chat_type": chat_type,
+            "ts": now,
+        }
+
         await update.message.reply_text(
-            "👨‍👩‍👧‍👦 <b>已授權 iPhone / 家庭群組名單</b>\n"
-            + "\n".join(rows)
-            + "\n\n新增：<code>/addmember ID</code>　移除：<code>/removemember ID</code>",
+            "👋 <b>已為你送出家庭成員加入申請！</b>\n"
+            "等管理員在 Telegram 按下「✅ 核准」後，你就會立刻收到通知並啟用底部快捷按鈕。\n"
+            f"（你的 Chat ID：<code>{chat.id}</code>）",
             parse_mode=ParseMode.HTML,
         )
+
+        if self._app is not None:
+            admin_id = self.settings.telegram_chat_id
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ 核准加入", callback_data=f"mem:approve:{chat.id}"),
+                        InlineKeyboardButton("❌ 拒絕", callback_data=f"mem:deny:{chat.id}"),
+                    ]
+                ]
+            )
+            admin_msg = (
+                "👤 <b>收到新的家人加入申請！</b>\n"
+                f"• 申請對象：<b>{html.escape(display_name)}</b>{html.escape(uname_str)}\n"
+                f"• Chat ID：<code>{chat.id}</code>\n\n"
+                "按下下方 <b>「✅ 核准加入」</b> 後，對方手機會立刻開通並自動顯示寵物監控快捷選單！"
+            )
+            try:
+                await self._app.bot.send_message(
+                    chat_id=admin_id,
+                    text=admin_msg,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+            except Exception:
+                logger.exception("傳送家人加入申請給主管理員失敗")
+
+    def _render_members(self, viewer_chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        is_admin = viewer_chat_id == self.settings.telegram_chat_id
+        member_lines = [
+            f"• <code>{cid}</code>{'（👑 主管理員）' if cid == self.settings.telegram_chat_id else ''}"
+            for cid in sorted(self.cfg.allowed_chat_ids)
+        ]
+        lines = [
+            f"👨‍👩‍👧‍👦 <b>已授權家庭成員名單（共 {len(self.cfg.allowed_chat_ids)} 位）</b>",
+            *member_lines,
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+
+        if is_admin and self._pending_join_requests:
+            lines.append("")
+            lines.append(f"📩 <b>待核准申請（{len(self._pending_join_requests)} 筆）：</b>")
+            for req_id, info in list(self._pending_join_requests.items())[:8]:
+                r_name = str(info.get("name") or req_id)
+                lines.append(f"• <b>{html.escape(r_name)}</b>（<code>{req_id}</code>）")
+                rows.append(
+                    [
+                        InlineKeyboardButton(f"✅ 核准 {r_name[:12]}", callback_data=f"mem:approve:{req_id}"),
+                        InlineKeyboardButton("❌ 拒絕", callback_data=f"mem:deny:{req_id}"),
+                    ]
+                )
+
+        if is_admin:
+            for cid in sorted(self.cfg.allowed_chat_ids):
+                if cid == self.settings.telegram_chat_id:
+                    continue
+                rows.append(
+                    [InlineKeyboardButton(f"🗑️ 移除成員 {cid}", callback_data=f"mem:del:{cid}")]
+                )
+
+        lines.append("")
+        lines.append(
+            "💡 <b>最簡單邀請方式（免查 ID）：</b>\n"
+            "把本機器人名片分享給家人，請家人點開按「<b>開始 / Start</b>」，"
+            "主管理員的聊天室就會立刻跳出「<b>✅ 核准加入</b>」按鈕，按一下馬上開通！\n"
+            "（也支援手動指令：<code>/addmember ID</code> ／ <code>/removemember ID</code>）"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton("🔄 重新整理", callback_data="mem:list"),
+                InlineKeyboardButton("⬅️ 返回設定中心", callback_data="cfg:main"),
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    @_authorized_only
+    async def cmd_members(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.effective_chat:
+            return
+        text, kb = self._render_members(update.effective_chat.id)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     @_authorized_only
     async def cmd_addmember(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4931,6 +5057,98 @@ class LitePetMonitorBot:
             sha = data.split(":", 2)[2]
             await q.answer("開始線上更新...")
             asyncio.create_task(self._apply_update(cid, sha))
+        elif data == "mem:list":
+            await q.answer("已重新整理家庭成員名單")
+            t, kb = self._render_members(cid)
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+        elif data.startswith("mem:approve:"):
+            if cid != self.settings.telegram_chat_id:
+                await q.answer("⛔ 僅主管理員可核准新成員加入", show_alert=True)
+                return
+            try:
+                target_id = int(data.split(":", 2)[2].strip())
+            except ValueError:
+                await q.answer("無效的 Chat ID", show_alert=True)
+                return
+            req_info = self._pending_join_requests.pop(target_id, None) or {}
+            req_name = str(req_info.get("name") or target_id)
+            self.store.add_member(target_id)
+            await q.answer(f"✅ 已核准 {req_name} 加入！", show_alert=True)
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("👨‍👩‍👧 查看家庭成員名單", callback_data="mem:list"),
+                        InlineKeyboardButton("⚙️ 設定中心", callback_data="cfg:main"),
+                    ]
+                ]
+            )
+            try:
+                await q.edit_message_text(
+                    f"✅ <b>已核准【{html.escape(req_name)}】</b>（<code>{target_id}</code>）加入寵物監控家庭名單！\n"
+                    "系統已同步傳送歡迎訊息與底部快捷選單到對方手機。",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+            except Exception:
+                pass
+            if self._app is not None:
+                pets_lbl = "／".join(self.cfg.pet_profiles.keys()) or "毛孩"
+                try:
+                    await self._app.bot.send_message(
+                        chat_id=target_id,
+                        text=(
+                            f"🎉 <b>歡迎加入！管理員已核准你的權限</b>\n"
+                            f"現在你可以隨時點下方按鈕查看 <b>{html.escape(pets_lbl)}</b> 即時畫面、短片與健康紀錄 👇"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=self._main_icon_keyboard(),
+                    )
+                except Exception:
+                    logger.warning("傳送核准歡迎訊息給 target_id=%s 失敗", target_id)
+        elif data.startswith("mem:deny:"):
+            if cid != self.settings.telegram_chat_id:
+                await q.answer("⛔ 僅主管理員可處理加入申請", show_alert=True)
+                return
+            try:
+                target_id = int(data.split(":", 2)[2].strip())
+            except ValueError:
+                await q.answer("無效的 Chat ID", show_alert=True)
+                return
+            req_info = self._pending_join_requests.pop(target_id, None) or {}
+            req_name = str(req_info.get("name") or target_id)
+            await q.answer(f"已拒絕 {req_name} 的申請")
+            try:
+                await q.edit_message_text(
+                    f"❌ 已拒絕 <b>{html.escape(req_name)}</b>（<code>{target_id}</code>）的加入申請。",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("👨‍👩‍👧 查看家庭成員名單", callback_data="mem:list")]]
+                    ),
+                )
+            except Exception:
+                pass
+        elif data.startswith("mem:del:"):
+            if cid != self.settings.telegram_chat_id:
+                await q.answer("⛔ 僅主管理員可移除家庭成員", show_alert=True)
+                return
+            try:
+                target_id = int(data.split(":", 2)[2].strip())
+            except ValueError:
+                await q.answer("無效的 Chat ID", show_alert=True)
+                return
+            ok = self.store.remove_member(target_id)
+            await q.answer(
+                f"🗑️ 已移除成員 {target_id}" if ok else "⚠️ 無法移除（找不到或為主管理員）",
+                show_alert=True,
+            )
+            t, kb = self._render_members(cid)
+            try:
+                await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
 
     async def _post_init(self, app: Application) -> None:
         await app.bot.set_my_commands(
