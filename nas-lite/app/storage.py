@@ -68,7 +68,32 @@ def classify_behavior_tag(
         return "drink"
     if any(k in blob for k in ("吃飯", "進食", "飯碗", "飼料", "吃東西", "啃骨頭", "eat")):
         return "eat"
-    if any(k in blob for k in ("如廁", "尿布", "尿墊", "上廁所", "排便", "排尿", "貓砂", "便盆", "toilet")):
+    if any(
+        k in blob
+        for k in (
+            "尿尿",
+            "小便",
+            "大便",
+            "撒尿",
+            "亂尿",
+            "抬腳",
+            "尿漬",
+            "蹲尿",
+            "便便",
+            "如廁",
+            "尿布",
+            "尿墊",
+            "上廁所",
+            "排便",
+            "排尿",
+            "貓砂",
+            "便盆",
+            "toilet",
+            "pee",
+            "urinat",
+            "poop",
+        )
+    ):
         return "toilet"
     if any(k in blob for k in ("睡覺", "趴睡", "休息", "打盹", "閉眼", "sleep")):
         return "sleep"

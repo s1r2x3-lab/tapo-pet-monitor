@@ -910,6 +910,48 @@ class TestNasLite(unittest.TestCase):
                 self.assertEqual(fake_client.post.await_count, 1)
                 self.assertEqual(reloaded.get_today_ai_usage("2027-01-01"), 3)
 
+    def test_dog_urination_prompt_and_classification(self) -> None:
+        import json
+        from app.media import PET_VISION_PROMPT
+        from app.storage import classify_behavior_tag
+
+        # 1. Prompt 必須明確包含公狗抬腳、母狗低蹲、水漬與定點/亂尿區分指引
+        for cue in ("抬腳尿尿", "低蹲尿尿", "弓背大便", "反光水漬", "疑似地板亂尿尿"):
+            self.assertIn(cue, PET_VISION_PROMPT)
+
+        # 2. 關鍵字分類涵蓋各種常見尿尿／大便說法
+        self.assertEqual(classify_behavior_tag(activity="抬腳尿尿", posture="抬腳尿尿"), "toilet")
+        self.assertEqual(classify_behavior_tag(activity="疑似地板亂尿尿", is_anomaly=True), "toilet")
+        self.assertEqual(classify_behavior_tag(summary="Wanda 在桌腳旁小便並留下尿漬"), "toilet")
+        self.assertEqual(classify_behavior_tag(activity="弓背大便"), "toilet")
+
+        # 3. Gemini 回傳亂尿尿 JSON 正確解析為 toilet + warning anomaly
+        raw = json.dumps(
+            {
+                "has_pet": True,
+                "has_person": False,
+                "pet_is_moving": True,
+                "matched_pets": ["Wanda"],
+                "pet_type": "Wanda",
+                "posture": "抬腳尿尿",
+                "emotion": "放鬆",
+                "behavior_tag": "toilet",
+                "activity": "抬腳亂尿尿",
+                "is_anomaly": True,
+                "anomaly_severity": "warning",
+                "anomaly_reason": "疑似在客廳桌腳旁抬腳亂尿尿，建議查看清理",
+                "summary": "Wanda 在客廳桌腳旁抬腳尿尿，非尿布墊區域",
+            },
+            ensure_ascii=False,
+        )
+        parsed = LiteGeminiAnalyzer.parse_response(raw, allowed_pets={"Natasha", "Wanda"})
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.behavior_tag, "toilet")
+        self.assertTrue(parsed.is_anomaly)
+        self.assertEqual(parsed.anomaly_severity, "warning")
+        self.assertEqual(parsed.posture, "抬腳尿尿")
+
 
 if __name__ == "__main__":
     unittest.main()

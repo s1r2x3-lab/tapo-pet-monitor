@@ -64,7 +64,7 @@ from app.media import (
 )
 from app.motion import FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, evaluate_motion_with_ratio
 from app.presence import PetPresenceTracker
-from app.storage import LiteEventRecord, LiteEventStorage
+from app.storage import LiteEventRecord, LiteEventStorage, classify_behavior_tag
 from app.updater import LiteGitHubUpdater
 
 logger = logging.getLogger(__name__)
@@ -1553,6 +1553,19 @@ class LitePetMonitorBot:
                 summary=summary,
                 location_hint=zone_hint,
             )
+        resolved_tag = (
+            "danger"
+            if is_danger_hit
+            else classify_behavior_tag(
+                activity=activity,
+                summary=summary,
+                posture=posture,
+                zones=[cam_name, *zone_names],
+                is_anomaly=is_anomaly,
+                anomaly_reason=anomaly_reason,
+                explicit_tag=behavior_tag,
+            )
+        )
         event_id = self.storage.add_event(
             timestamp=now_ts,
             pet_type=pet_type,
@@ -1563,10 +1576,10 @@ class LitePetMonitorBot:
             emotion=emotion,
             is_anomaly=is_anomaly or is_danger_hit,
             anomaly_reason=anomaly_reason or (f"進入危險圍籬（{zone_hint}）" if is_danger_hit else ""),
-            behavior_tag="danger" if is_danger_hit else behavior_tag,
+            behavior_tag=resolved_tag,
         )
 
-        # 危險電子圍籬與異常警示不受靜音或在家模式限制，確保即時保護毛孩
+        # 危險電子圍籬與異常警示（含亂尿尿）不受靜音或在家模式限制，確保即時保護毛孩
         if (self.is_muted() or self.cfg.presence_mode == "home") and not (is_anomaly or is_urgent):
             return
 
@@ -1575,8 +1588,12 @@ class LitePetMonitorBot:
             title = f"🚨⚠️ <b>【危險圍籬警報・{html.escape(cam_name)}】{html.escape(pet_type)}進入警戒區！</b>"
         elif is_urgent:
             title = f"🚨 <b>【緊急異常警報・{html.escape(cam_name)}】{html.escape(pet_type)}需立即查看！</b>"
+        elif resolved_tag == "toilet" and is_anomaly:
+            title = f"💧⚠️ <b>【疑似亂尿尿提醒・{html.escape(cam_name)}】{html.escape(pet_type)}！</b>"
         elif is_anomaly:
             title = f"🚨 <b>【異常警示・{html.escape(cam_name)}】{html.escape(pet_type)}出現異常狀態！</b>"
+        elif resolved_tag == "toilet":
+            title = f"💧 <b>【毛孩如廁紀錄・{html.escape(cam_name)}】{html.escape(pet_type)}</b>"
         else:
             title = f"🐾 <b>偵測到【{html.escape(pet_type)}】於【{html.escape(zone_hint)}】活動</b>"
 
@@ -1847,11 +1864,25 @@ class LitePetMonitorBot:
                 mark_missing_out_of_view=True,
             )
 
-        # 若定時巡檢發現異常（例如咬家具／不適），立即警示（不受靜音限制）
+        # 若定時巡檢發現異常（例如亂尿尿／咬家具／不適），立即警示（不受靜音限制）
         if anomalies:
             for cam, img, vision in anomalies:
+                anom_tag = classify_behavior_tag(
+                    activity=vision.activity,
+                    summary=vision.summary,
+                    posture=vision.posture,
+                    zones=[cam.entry.name],
+                    is_anomaly=True,
+                    anomaly_reason=vision.anomaly_reason,
+                    explicit_tag=vision.behavior_tag,
+                )
+                header = (
+                    f"💧⚠️ <b>【巡檢亂尿尿提醒・{html.escape(cam.entry.name)}】{html.escape(vision.pet_type)}</b>"
+                    if anom_tag == "toilet"
+                    else f"🚨 <b>【巡檢異常警示・{html.escape(cam.entry.name)}】{html.escape(vision.pet_type)}</b>"
+                )
                 caption = (
-                    f"🚨 <b>【巡檢異常警示・{html.escape(cam.entry.name)}】{html.escape(vision.pet_type)}</b>\n"
+                    f"{header}\n"
                     f"• 狀態：{html.escape(vision.posture or '異常')}／{html.escape(vision.emotion or '異常')}\n"
                     f"• 原因：<b>{html.escape(vision.anomaly_reason or vision.summary)}</b>"
                 )
