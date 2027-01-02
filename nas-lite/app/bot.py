@@ -7,6 +7,7 @@ import hashlib
 import html
 import io
 import logging
+import math
 import os
 import re
 import tempfile
@@ -121,6 +122,7 @@ class _CameraRuntime:
     offline_alerted: bool = False
     next_motion_check_ts: float = 0.0
     empty_streak: int = 0
+    consecutive_motion: int = 0
 
     def __post_init__(self) -> None:
         self.monitor_resume_event.set()
@@ -184,6 +186,10 @@ class LitePetMonitorBot:
         self._ptz_scan_lock = asyncio.Lock()
         self._last_daily_sent = ""
         self._daily_limit_notified_date = ""
+        self._ai_hour_key = ""
+        self._ai_hour_count = 0
+        self._ai_breakdown_date = ""
+        self._ai_breakdown: Counter[str] = Counter()
         self._missing_key_warned = False
         self._ip_wizard: dict[int, dict[str, Any]] = {}
         self._pet_refs_dir = Path(settings.data_dir) / "pet_refs"
@@ -248,15 +254,66 @@ class LitePetMonitorBot:
     def _today_str(self) -> str:
         return datetime.now(self.tz).strftime("%Y-%m-%d")
 
-    def _record_ai_api_call(self) -> None:
-        self.store.increment_ai_usage(self._today_str())
+    def _bump_ai_breakdown(self, bucket: str) -> None:
+        today = self._today_str()
+        if self._ai_breakdown_date != today:
+            self._ai_breakdown_date = today
+            self._ai_breakdown.clear()
+        self._ai_breakdown[bucket] += 1
 
-    def _check_daily_ai_budget(self, is_background: bool) -> tuple[bool, str]:
-        """每日 AI 呼叫上限防爆鎖：背景自動監控達上限即煞車，手動查詢（/where、/find）不受影響。"""
+    def _format_ai_breakdown(self) -> str:
+        today = self._today_str()
+        if self._ai_breakdown_date != today or not self._ai_breakdown:
+            return ""
+        labels = [
+            ("pet", "🐶拍到狗"),
+            ("person", "👤有人略過"),
+            ("empty", "🌫️光影空畫面"),
+            ("checkin", "⏱️定時巡檢"),
+            ("bark", "🔊聲響"),
+        ]
+        parts = [f"{lbl} {self._ai_breakdown[k]}" for k, lbl in labels if self._ai_breakdown[k] > 0]
+        return " ｜ ".join(parts)
+
+    def _current_hourly_ai_cap(self, now_dt: datetime | None = None) -> tuple[int, int]:
+        """計算目前這個小時的動態配速上限，確保每日總上限能均勻撐滿 24 小時不提早歸零。"""
+        limit = int(self.cfg.daily_ai_limit)
+        if limit <= 0:
+            return 0, 0
+        now = now_dt.astimezone(self.tz) if now_dt else datetime.now(self.tz)
+        today = now.strftime("%Y-%m-%d")
+        hour_key = now.strftime("%Y-%m-%d-%H")
+        hour_used = self._ai_hour_count if self._ai_hour_key == hour_key else 0
+        used_today = self.store.get_today_ai_usage(today)
+        remaining_today = max(0, limit - used_today)
+        start_of_hour_remaining = min(limit, remaining_today + hour_used)
+        if start_of_hour_remaining <= 0:
+            return hour_used, 0
+        hours_left = max(1, 24 - now.hour)
+        hour_cap = max(
+            2,
+            min(start_of_hour_remaining, math.ceil((start_of_hour_remaining / hours_left) * 1.25)),
+        )
+        return hour_used, hour_cap
+
+    def _record_ai_api_call(self) -> None:
+        now = datetime.now(self.tz)
+        self.store.increment_ai_usage(now.strftime("%Y-%m-%d"))
+        hour_key = now.strftime("%Y-%m-%d-%H")
+        if self._ai_hour_key != hour_key:
+            self._ai_hour_key = hour_key
+            self._ai_hour_count = 0
+        self._ai_hour_count += 1
+
+    def _check_daily_ai_budget(
+        self, is_background: bool, *, now_dt: datetime | None = None
+    ) -> tuple[bool, str]:
+        """每日防爆鎖＋每小時智能配速：背景自動監控均勻分配 24 小時額度，手動查詢不受影響。"""
         limit = int(self.cfg.daily_ai_limit)
         if not is_background or limit <= 0:
             return True, ""
-        today = self._today_str()
+        now = now_dt.astimezone(self.tz) if now_dt else datetime.now(self.tz)
+        today = now.strftime("%Y-%m-%d")
         used = self.store.get_today_ai_usage(today)
         if used >= limit:
             if self._daily_limit_notified_date != today and self._app is not None:
@@ -267,6 +324,13 @@ class LitePetMonitorBot:
                 except RuntimeError:
                     pass
             return False, f"已達今日 AI 背景防爆上限（{used}/{limit} 次，手動查詢不受影響）"
+
+        hour_used, hour_cap = self._current_hourly_ai_cap(now_dt=now)
+        if hour_cap > 0 and hour_used >= hour_cap:
+            return (
+                False,
+                f"本小時智能配速已達 {hour_used}/{hour_cap} 次（整點自動恢復，避免提早耗盡全天額度）",
+            )
         return True, ""
 
     async def _notify_daily_budget_reached(self, used: int, limit: int) -> None:
@@ -274,11 +338,13 @@ class LitePetMonitorBot:
             return
         unit_cost = estimate_call_cost_ntd(self.analyzer.model)
         est_today = used * unit_cost
+        breakdown = self._format_ai_breakdown()
+        breakdown_line = f"• 今日消耗來源：{breakdown}\n" if breakdown else ""
         kb = InlineKeyboardMarkup(
             [
                 [
                     InlineKeyboardButton(
-                        "💰 調整上限 / 一鍵切最省模型",
+                        "💰 調整上限 / 一鍵省錢耐撐組",
                         callback_data="cfg:menu_budget",
                     )
                 ]
@@ -287,6 +353,7 @@ class LitePetMonitorBot:
         msg = (
             f"🛡️ <b>今日 AI 背景防爆上限已觸發（{used} / {limit} 次）</b>\n"
             f"• 目前模型：<code>{html.escape(self.analyzer.model)}</code>（若綁付費今日預估約 NT${est_today:.1f}）\n"
+            f"{breakdown_line}"
             "• <b>背景自動監控 AI</b> 已暫停至午夜 00:00 自動重置，保護額度與帳單不爆表。\n"
             "• 你仍可隨時點「🐾 寵物現況」、「📸 看即時畫面」或「🔍 找狗狗」手動查詢（不受影響）。"
         )
@@ -310,7 +377,8 @@ class LitePetMonitorBot:
         est_today = used * unit_cost
         if limit > 0:
             est_month_cap = limit * 30 * unit_cost
-            limit_line = f"<b>{limit} 次 / 天</b>（若綁付費每月封頂約 <b>NT${est_month_cap:.0f}</b>）"
+            hour_used, hour_cap = self._current_hourly_ai_cap()
+            limit_line = f"<b>{limit} 次 / 天</b>（本小時配速 {hour_used}/{hour_cap} 次｜綁卡月封頂約 <b>NT${est_month_cap:.0f}</b>）"
         else:
             limit_line = "<b>♾️ 不設上限</b>（⚠️ 若綁付費請留意帳單）"
 
@@ -322,18 +390,20 @@ class LitePetMonitorBot:
         else:
             checkin_note = "⚪ 關閉（每天純巡檢 0 次，僅動態觸發才叫 AI）"
 
+        breakdown = self._format_ai_breakdown()
+        breakdown_line = f"• 今日消耗來源：{breakdown}\n" if breakdown else ""
         burst_note = "🎞️ 3連拍（耗約 2.5 倍額度）" if self.cfg.burst_analysis_enabled else "📸 單張（最省額度）"
         text = (
-            "💰 <b>每日 AI 呼叫上限防爆鎖（帳單／額度保護）</b>\n"
+            "💰 <b>每日 AI 呼叫上限防爆鎖＋24H 智能配速</b>\n"
             f"• 目前模型：<code>{html.escape(cur_model)}</code>（付費約 NT${unit_cost:.2f}/次）\n"
             f"• 今日已呼叫：<b>{used} 次</b>（若綁付費今日預估約 NT${est_today:.1f}）\n"
-            f"• 每日背景上限：{limit_line}\n"
+            f"{breakdown_line}"
+            f"• 每日上限／配速：{limit_line}\n"
             f"• 定時巡檢消耗：{checkin_note}\n"
-            f"• 動態冷卻／模式：<b>{self.cfg.cooldown_seconds} 秒</b> ／ {burst_note}\n\n"
-            "💡 若下午就撞到 200 次上限，通常是<b>定時巡檢太密</b>（3 台鏡頭每 10 分鐘巡檢一天就要 432 次！）。\n"
-            "點下方 <b>「一鍵省錢降頻組」</b> 會自動改為：\n"
-            "<code>2.5 Flash-Lite</code> ＋ <b>60 分鐘巡檢</b>（一天僅 72 次）＋ <b>60 秒冷卻</b> ＋ <b>單張</b> ＋ <b>上限 200 次</b>，"
-            "整天 24H 夠用又不爆額度（綁卡月封頂約 <b>NT$60</b>）！"
+            f"• 動態冷卻／靈敏度：<b>{self.cfg.cooldown_seconds} 秒</b> ／ <b>{self.cfg.motion_threshold * 100:.1f}%</b>（{burst_note}）\n\n"
+            "🛡️ <b>24 小時智能配速已啟用</b>：系統會把剩餘額度自動平均分配到今天剩下的每小時，絕不再半天就燒光！\n"
+            "點下方 <b>「一鍵省錢耐撐組」</b> 會自動設為：\n"
+            "<code>2.5 Flash-Lite</code> ＋ <b>2小時巡檢</b>（整天僅 36 次）＋ <b>3分鐘冷卻</b> ＋ <b>4.5% 抗雜訊</b> ＋ <b>單張</b> ＋ <b>上限 200 次</b>！"
         )
 
         def _cap_btn(val: int, label: str) -> InlineKeyboardButton:
@@ -345,7 +415,7 @@ class LitePetMonitorBot:
         rows = [
             [
                 InlineKeyboardButton(
-                    "💰 一鍵省錢降頻組（2.5 Lite＋60分巡檢＋60秒冷卻）",
+                    "💰 一鍵省錢耐撐組（2.5 Lite＋2h巡檢＋3分冷卻）",
                     callback_data="cfg:preset_budget_safe",
                 )
             ],
@@ -1083,9 +1153,19 @@ class LitePetMonitorBot:
                         self._last_motion_ratio = curr_ratio
                         self._peak_motion_ratio = max(self._peak_motion_ratio, curr_ratio)
                         if match is not None:
+                            # 過濾瞬間全域亮度跳動（開關燈、夜視紅外線切換、電視換幕、陽光雲影 > 45% 全畫面變動）
+                            if curr_ratio >= 0.45:
+                                cam.consecutive_motion = 0
+                                prev_frame = frame
+                                continue
+                            cam.consecutive_motion += 1
                             is_danger_hit = (cam_key in self.cfg.danger_cameras) or bool(
                                 set(match.triggered_zones) & self.cfg.danger_zones
                             )
+                            # 微小雜訊（< 8%）需連續 2 秒有動才送 AI，避免單幀窗簾/光影/壓縮雜訊白耗額度
+                            if not is_danger_hit and curr_ratio < 0.08 and cam.consecutive_motion < 2:
+                                prev_frame = frame
+                                continue
                             # 在家模式下僅保留危險電子圍籬觸發，省去一般走動洗版與 Gemini 額度
                             if self.cfg.presence_mode == "home" and not is_danger_hit:
                                 prev_frame = frame
@@ -1103,6 +1183,7 @@ class LitePetMonitorBot:
                                 and (now_ts - cam.last_check_ts) >= 5.0
                             ):
                                 cam.analyzing = True
+                                cam.consecutive_motion = 0
                                 cam.last_check_ts = now_ts
                                 self._motion_triggers += 1
                                 asyncio.create_task(
@@ -1110,6 +1191,8 @@ class LitePetMonitorBot:
                                         cam_key, match.triggered_zones, match.max_ratio
                                     )
                                 )
+                        else:
+                            cam.consecutive_motion = 0
                     prev_frame = frame
             except asyncio.CancelledError:
                 await terminate_ffmpeg_gracefully(proc, term_timeout=1.5)
@@ -1228,6 +1311,8 @@ class LitePetMonitorBot:
                 pet_ref_images=self._load_pet_ref_images(),
                 is_background=True,
             )
+            if vision is not None:
+                self._bump_ai_breakdown("bark")
             # 嚴格防拍人：若有人在畫面中且開啟防拍人，略過（可能是人在講話）
             if self.cfg.ignore_when_person_present and vision is not None and vision.has_person:
                 logger.info("[%s] 聲響觸發時偵測到人類入鏡，略過通知。", cam_name)
@@ -1404,15 +1489,17 @@ class LitePetMonitorBot:
         if not accepted:
             cam.empty_streak = min(5, cam.empty_streak + 1)
             if vision is None and self.analyzer.last_status_code == 429:
-                backoff_sec = 120.0
+                backoff_sec = 180.0
             elif vision is not None and vision.has_person:
-                # 畫面有人活動（例如家人看電視或煮飯）：退避 60~120 秒，避免每幾秒狂呼叫 Gemini 耗盡配額
-                backoff_sec = min(120.0, 60.0 + 30.0 * (cam.empty_streak - 1))
+                self._bump_ai_breakdown("person")
+                # 畫面有人活動（例如家人看電視或煮飯）：退避 3~10 分鐘，大幅避免家人活動白燒每日額度
+                backoff_sec = min(600.0, 180.0 * cam.empty_streak)
             elif vision is not None and not vision.has_pet:
-                # 電視閃動或光影雜訊：退避 20~60 秒
-                backoff_sec = min(60.0, 20.0 * cam.empty_streak)
+                self._bump_ai_breakdown("empty")
+                # 電視閃動、窗簾陽光或光影雜訊：退避 1.5~5 分鐘
+                backoff_sec = min(300.0, 90.0 * cam.empty_streak)
             else:
-                backoff_sec = 30.0
+                backoff_sec = 60.0
             cam.next_motion_check_ts = time.time() + backoff_sec
 
             detail_reason = reject_reason
@@ -1425,6 +1512,8 @@ class LitePetMonitorBot:
             logger.info("[%s] 已略過本次動態觸發（退避 %.0f 秒）：%s", cam_name, backoff_sec, detail_reason)
             return
 
+        if vision is not None:
+            self._bump_ai_breakdown("pet")
         cam.empty_streak = 0
         cam.next_motion_check_ts = 0.0
 
@@ -1723,6 +1812,7 @@ class LitePetMonitorBot:
             if vision is None:
                 had_error = True
                 continue
+            self._bump_ai_breakdown("checkin")
 
             # 嚴格防拍人保護：有人入鏡時不發照片也不追蹤人類
             if self.cfg.ignore_when_person_present and vision.has_person:
@@ -2490,11 +2580,11 @@ class LitePetMonitorBot:
         used_today = self.store.get_today_ai_usage(self._today_str())
         unit_cost = estimate_call_cost_ntd(self.analyzer.model)
         est_today = used_today * unit_cost
-        budget_desc = (
-            f"<b>{used_today} / {c.daily_ai_limit} 次</b>（若付費今日約 NT${est_today:.1f}）"
-            if c.daily_ai_limit > 0
-            else f"<b>{used_today} 次 / 無上限</b>（若付費今日約 NT${est_today:.1f}）"
-        )
+        if c.daily_ai_limit > 0:
+            h_used, h_cap = self._current_hourly_ai_cap()
+            budget_desc = f"<b>{used_today} / {c.daily_ai_limit} 次</b>（本小時配速 {h_used}/{h_cap}｜付費約 NT${est_today:.1f}）"
+        else:
+            budget_desc = f"<b>{used_today} 次 / 無上限</b>（若付費今日約 NT${est_today:.1f}）"
         budget_btn_lbl = (
             f"💰 防爆上限（{c.daily_ai_limit}/天）"
             if c.daily_ai_limit > 0
@@ -2535,7 +2625,7 @@ class LitePetMonitorBot:
                 ],
                 [
                     InlineKeyboardButton(
-                        "💰 一鍵省錢降頻組（2.5 Lite＋60分巡檢＋60秒冷卻）",
+                        "💰 一鍵省錢耐撐組（2.5 Lite＋2h巡檢＋3分冷卻）",
                         callback_data="cfg:preset_budget_safe",
                     )
                 ],
@@ -4467,16 +4557,16 @@ class LitePetMonitorBot:
             self.analyzer.quota_backoff_until = 0.0
             self.cfg.daily_ai_limit = 200
             self.cfg.burst_analysis_enabled = False
-            self.cfg.checkin_interval_minutes = 60
-            self.cfg.out_of_view_alert_minutes = 120
+            self.cfg.checkin_interval_minutes = 120
+            self.cfg.out_of_view_alert_minutes = 180
             self.cfg.checkin_send_periodic_photo = False
-            self.cfg.cooldown_seconds = 60
-            self.cfg.motion_threshold = 0.035
+            self.cfg.cooldown_seconds = 180
+            self.cfg.motion_threshold = 0.045
             self.store.save()
             if self.store.get_today_ai_usage(self._today_str()) < 200:
                 self._daily_limit_notified_date = ""
             await q.answer(
-                "💰 已套用省錢降頻組：2.5 Flash-Lite ＋ 60分巡檢 ＋ 60秒冷卻 ＋ 單張 ＋ 上限200！",
+                "💰 已套用省錢耐撐組：2.5 Lite ＋ 2h巡檢 ＋ 3分冷卻 ＋ 4.5%抗雜訊 ＋ 24H智能配速！",
                 show_alert=True,
             )
             t, kb = self._render_budget_menu()
@@ -4678,15 +4768,37 @@ class LitePetMonitorBot:
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_sens":
             await q.answer()
-            opts = [("極靈敏 1.0%", "0.010"), ("高靈敏 1.5%", "0.015"), ("標準 3.5%", "0.035"), ("適中 6%", "0.06")]
+            cur_th = round(self.cfg.motion_threshold, 3)
+            opts = [
+                ("極靈敏 1.5%", "0.015"),
+                ("標準 3.5%", "0.035"),
+                ("省額度 4.5%", "0.045"),
+                ("抗雜訊 6.0%", "0.060"),
+            ]
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_sens:{v}") for lbl, v in opts[:2]],
-                    [InlineKeyboardButton(lbl, callback_data=f"cfg:set_sens:{v}") for lbl, v in opts[2:]],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if abs(cur_th - float(v)) < 0.001 else ''}{lbl}",
+                            callback_data=f"cfg:set_sens:{v}",
+                        )
+                        for lbl, v in opts[:2]
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if abs(cur_th - float(v)) < 0.001 else ''}{lbl}",
+                            callback_data=f"cfg:set_sens:{v}",
+                        )
+                        for lbl, v in opts[2:]
+                    ],
                     [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
                 ]
             )
-            await q.edit_message_text("🎚️ <b>選擇動態偵測靈敏度</b>（數值越低越靈敏）", parse_mode=ParseMode.HTML, reply_markup=kb)
+            await q.edit_message_text(
+                "🎚️ <b>選擇動態偵測靈敏度</b>（數值越高越省額度、越抗光影／電視雜訊）",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
         elif data.startswith("cfg:set_sens:"):
             self.cfg.motion_threshold = float(data.split(":", 2)[2])
             self.store.save()
@@ -4695,14 +4807,31 @@ class LitePetMonitorBot:
             await q.edit_message_text(t, parse_mode=ParseMode.HTML, reply_markup=kb)
         elif data == "cfg:menu_cd":
             await q.answer()
+            cur_cd = int(self.cfg.cooldown_seconds)
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton(f"{s}秒", callback_data=f"cfg:set_cd:{s}") for s in (10, 15, 30)],
-                    [InlineKeyboardButton(f"{s}秒", callback_data=f"cfg:set_cd:{s}") for s in (60, 180, 300)],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if cur_cd == s else ''}{s}秒",
+                            callback_data=f"cfg:set_cd:{s}",
+                        )
+                        for s in (15, 30, 60)
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅ ' if cur_cd == s else ''}{s}秒",
+                            callback_data=f"cfg:set_cd:{s}",
+                        )
+                        for s in (120, 180, 300)
+                    ],
                     [InlineKeyboardButton("⬅️ 返回", callback_data="cfg:main")],
                 ]
             )
-            await q.edit_message_text("⏱️ <b>選擇通知冷卻秒數</b>", parse_mode=ParseMode.HTML, reply_markup=kb)
+            await q.edit_message_text(
+                "⏱️ <b>選擇通知冷卻秒數</b>（同台鏡頭拍到狗狗後多久才再叫一次 AI；推薦 180~300 秒最省額度）",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
         elif data.startswith("cfg:set_cd:"):
             self.cfg.cooldown_seconds = int(data.split(":", 2)[2])
             self.store.save()
